@@ -114,7 +114,12 @@ jobs:
         run: uv sync
 
       - name: Test
+        timeout-minutes: 60
         run: |
+          # Dump all Python thread stacks before pytest-timeout, including during teardown.
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:-} -o faulthandler_timeout=120"
+          fi
           uv run make test
         shell: bash
         env:
