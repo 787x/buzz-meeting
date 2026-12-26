@@ -2,6 +2,7 @@ import os
 from typing import Tuple, Optional
 
 from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QWidget,
     QPushButton,
@@ -11,9 +12,12 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QVBoxLayout,
     QMessageBox,
+    QGroupBox,
+    QLabel,
 )
 
 from buzz.locale import _
+from buzz.paths import resolve_document_portal_path
 from buzz.store.keyring_store import Key, get_password
 from buzz.transcriber.transcriber import (
     TranscriptionOptions,
@@ -28,6 +32,10 @@ from buzz.widgets.preferences_dialog.models.folder_watch_preferences import (
 )
 from buzz.widgets.transcriber.file_transcription_form_widget import (
     FileTranscriptionFormWidget,
+)
+from buzz.widgets.transcriber.speaker_identification_options_widget import (
+    SpeakerIdentificationOptions,
+    SpeakerIdentificationOptionsWidget,
 )
 
 
@@ -49,6 +57,9 @@ class FolderWatchPreferencesWidget(QWidget):
         delete_checkbox = QCheckBox(_("Delete processed files"))
         delete_checkbox.setChecked(config.delete_processed_files)
         delete_checkbox.setObjectName("DeleteProcessedFilesCheckbox")
+        delete_checkbox.setToolTip(
+            _("Note: Audio playback will not be available")
+        )
         delete_checkbox.stateChanged.connect(self.on_delete_processed_files_changed)
 
         self.input_folder_browse_button = QPushButton(_("Browse"))
@@ -98,6 +109,11 @@ class FolderWatchPreferencesWidget(QWidget):
 
         self.delete_checkbox = delete_checkbox
 
+        (
+            self.speaker_identification_label,
+            self.speaker_identification_group_box,
+        ) = self._create_speaker_identification_group()
+
         layout = QVBoxLayout(self)
 
         folders_form_layout = QFormLayout()
@@ -110,14 +126,58 @@ class FolderWatchPreferencesWidget(QWidget):
 
         layout.addLayout(folders_form_layout)
         layout.addWidget(self.transcription_form_widget)
+        layout.addWidget(self.speaker_identification_label)
+        layout.addWidget(self.speaker_identification_group_box)
         layout.addStretch()
 
         self.setLayout(layout)
 
         self._set_settings_enabled(config.enabled)
 
+    def _create_speaker_identification_group(self) -> Tuple[QLabel, QGroupBox]:
+        title_label = QLabel(_("Speaker identification"), self)
+        title_label.setObjectName("SpeakerIdentificationLabel")
+        font = title_label.font()
+        font.setWeight(QFont.Weight.Bold)
+        title_label.setFont(font)
+
+        group_box = QGroupBox(self)
+        group_box.setObjectName("SpeakerIdentificationGroupBox")
+
+        self.speaker_identification_options_widget = SpeakerIdentificationOptionsWidget(
+            SpeakerIdentificationOptions(
+                identify_speakers=self.config.identify_speakers,
+                speaker_diarizer=self.config.speaker_diarizer,
+                speaker_count=self.config.speaker_count,
+                merge_speaker_sentences=self.config.merge_speaker_sentences,
+            ),
+            parent=group_box,
+        )
+        self.speaker_identification_options_widget.options_changed.connect(
+            self.on_speaker_identification_options_changed
+        )
+        self.speaker_identification_options_widget.set_options_enabled(
+            self.config.enabled
+        )
+
+        group_layout = QVBoxLayout(group_box)
+        group_layout.addWidget(self.speaker_identification_options_widget)
+
+        return title_label, group_box
+
+    def on_speaker_identification_options_changed(
+        self, options: SpeakerIdentificationOptions
+    ):
+        self.config.identify_speakers = options.identify_speakers
+        self.config.speaker_diarizer = options.speaker_diarizer
+        self.config.speaker_count = options.speaker_count
+        self.config.merge_speaker_sentences = options.merge_speaker_sentences
+        self.config_changed.emit(self.config)
+
     def on_click_browse_input_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, _("Select Input Folder"))
+        folder = resolve_document_portal_path(
+            QFileDialog.getExistingDirectory(self, _("Select Input Folder"))
+        )
         self.input_folder_line_edit.setText(folder)
         self.on_input_folder_changed(folder)
 
@@ -126,7 +186,9 @@ class FolderWatchPreferencesWidget(QWidget):
         self.config_changed.emit(self.config)
 
     def on_click_browse_output_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, _("Select Output Folder"))
+        folder = resolve_document_portal_path(
+            QFileDialog.getExistingDirectory(self, _("Select Output Folder"))
+        )
         if not folder:
             return
         if self._is_subfolder_of_input(folder):
@@ -186,6 +248,7 @@ class FolderWatchPreferencesWidget(QWidget):
         self.output_folder_browse_button.setEnabled(enabled)
         self.delete_checkbox.setEnabled(enabled)
         self.transcription_form_widget.setEnabled(enabled)
+        self.speaker_identification_options_widget.set_options_enabled(enabled)
 
     def on_enable_changed(self, state: int):
         enabled = state == 2

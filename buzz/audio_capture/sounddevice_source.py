@@ -1,7 +1,8 @@
 import threading
 from typing import Any, Optional
 
-import sounddevice
+from buzz.sounddevice_compat import sounddevice
+from buzz.audio_devices import register_stream, unregister_stream
 
 from buzz.audio_capture.source import (
     AudioErrorCallback,
@@ -55,9 +56,11 @@ class SoundDeviceAudioSource(AudioSource):
                     channels=1,
                     callback=stream_callback,
                 )
+                register_stream(stream)
                 stream.start()
             except Exception as exc:
                 if stream is not None:
+                    unregister_stream(stream)
                     try:
                         stream.close()
                     except Exception:
@@ -79,5 +82,6 @@ class SoundDeviceAudioSource(AudioSource):
                 try:
                     stream.close()
                 finally:
+                    unregister_stream(stream)
                     self._stream = None
                     self._active = False

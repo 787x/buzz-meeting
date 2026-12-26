@@ -1,5 +1,5 @@
 # Change also in pyproject.toml and buzz/__version__.py
-version := 1.4.5
+version := 1.4.6
 
 mac_app_path := ./dist/Buzz.app
 mac_zip_path := ./dist/Buzz-${version}-mac.zip
@@ -17,7 +17,7 @@ _bundle_windows_prepare:
 	expected_setup_head=5f473ca98ef3b6ef225bfcb20fc4ff02105c4872; \
 	expected_setup_generated=7b169591d41ec8db934d102962199f4c9c7dcafd; \
 	expected_impl_head=523aaba0cb6bd69472c1fe7eb78348f700f0a75e; \
-	expected_impl_generated=416a5291873016c8f4391190c155811321d343a6; \
+	expected_impl_generated=1a077254140891767bc13c9291b18d99729a054e; \
 	gitlink="$$(git ls-tree HEAD -- ctc_forced_aligner | awk '{print $$3}')"; \
 	ctc_head="$$(git -C ctc_forced_aligner rev-parse HEAD)"; \
 	setup_head="$$(git -C ctc_forced_aligner rev-parse HEAD:setup.py)"; \
@@ -241,7 +241,12 @@ ifeq ($(shell uname -s), Linux)
 	rm -rf whisper.cpp/build || true
 	-mkdir -p buzz/whisper_cpp
 	cmake -S whisper.cpp -B whisper.cpp/build/ -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DCMAKE_INSTALL_RPATH='$$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DGGML_VULKAN=1 -DGGML_NATIVE=OFF
-	cmake --build whisper.cpp/build -j --config Release --verbose
+	# Cap parallel jobs at the CPU count. A bare -j lets make start every Vulkan
+	# shader target at once, and each one runs several glslc processes. That can
+	# run a CI runner out of memory. When that happens, the shader generator skips
+	# the shaders it could not fork for and still exits successfully, so the build
+	# only fails later, at link time, with undefined matmul_*_cm1 symbols.
+	cmake --build whisper.cpp/build -j $(shell nproc) --config Release --verbose
 	cp whisper.cpp/build/bin/whisper-cli buzz/whisper_cpp/ || true
 	cp whisper.cpp/build/bin/whisper-server buzz/whisper_cpp/ || true
 	cp -P whisper.cpp/build/src/libwhisper.so* buzz/whisper_cpp/ || true
@@ -367,13 +372,16 @@ translation_po_all:
 	$(MAKE) translation_po locale=de_DE
 	$(MAKE) translation_po locale=en_US
 	$(MAKE) translation_po locale=es_ES
+	$(MAKE) translation_po locale=fr
 	$(MAKE) translation_po locale=it_IT
 	$(MAKE) translation_po locale=ja_JP
+	$(MAKE) translation_po locale=ko_KR
 	$(MAKE) translation_po locale=lv_LV
 	$(MAKE) translation_po locale=nl
 	$(MAKE) translation_po locale=pl_PL
 	$(MAKE) translation_po locale=pt_BR
 	$(MAKE) translation_po locale=ru
+	$(MAKE) translation_po locale=tr_TR
 	$(MAKE) translation_po locale=uk_UA
 	$(MAKE) translation_po locale=zh_CN
 	$(MAKE) translation_po locale=zh_TW

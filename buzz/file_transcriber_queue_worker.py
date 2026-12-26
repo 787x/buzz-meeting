@@ -1,14 +1,19 @@
+import json
 import logging
 import multiprocessing
 import os
 import queue
 import ssl
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional, Tuple, List, Set
 from uuid import UUID, uuid4
 from dataclasses import dataclass
 
+from buzz.ffmpeg_utils import find_ffmpeg, find_ffprobe
+from buzz.pip_utils import subprocess_hide_window_kwargs
 from buzz.sleep_inhibitor import TaskActivity
 
 # Fix SSL certificate verification for bundled applications (macOS, Windows)
@@ -27,7 +32,6 @@ from PyQt6.QtCore import QObject, QThread, pyqtSignal, pyqtSlot, Qt
 
 # Patch subprocess for demucs to prevent console windows on Windows
 if sys.platform == "win32":
-    import subprocess
     _original_run = subprocess.run
     _original_check_output = subprocess.check_output
 
@@ -54,50 +58,263 @@ if sys.platform == "win32":
     subprocess.run = _patched_run
     subprocess.check_output = _patched_check_output
 
-from demucs import api as demucsApi
-
 from buzz.locale import _
+
+
+# Speech extraction runs over the whole file in fixed-length windows. Demucs
+# keeps the input and all four separated stems in memory, so separating a whole
+# file at once costs about 20x the decoded audio size (~9 GB per hour of audio)
+# and grows without bound with file length. Windowing keeps it flat.
+_EXTRACTION_WINDOW_SECONDS = 300
+# Each window is separated with this much of the neighbouring audio on either
+# side, and that context is trimmed off before writing, so window boundaries
+# don't show up as seams in the extracted speech.
+_EXTRACTION_CONTEXT_SECONDS = 10
+
+
+def _probe_audio(file_path: str) -> Tuple[bool, float]:
+    """Return whether the file has an audio stream and its duration in seconds."""
+    result = subprocess.run(
+        [
+            find_ffprobe(),
+            "-v", "quiet",
+            "-print_format", "json",
+            "-show_streams",
+            "-show_format",
+            file_path,
+        ],
+        capture_output=True,
+        **subprocess_hide_window_kwargs(),
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"ffprobe failed: {result.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+
+    probe = json.loads(result.stdout or b"{}")
+    audio_streams = [
+        stream
+        for stream in probe.get("streams", [])
+        if stream.get("codec_type") == "audio"
+    ]
+    if not audio_streams:
+        return False, 0.0
+
+    for source in (audio_streams[0], probe.get("format", {})):
+        try:
+            duration = float(source.get("duration"))
+        except (TypeError, ValueError):
+            continue
+        if duration > 0:
+            return True, duration
+
+    return True, 0.0
+
+
+def _start_audio_decoder(file_path: str, samplerate: int, channels: int, stderr):
+    """Decode the file to raw float32 samples streamed on stdout."""
+    return subprocess.Popen(
+        [
+            find_ffmpeg(),
+            "-nostdin",
+            "-i", file_path,
+            "-vn",
+            "-f", "f32le",
+            "-acodec", "pcm_f32le",
+            "-ac", str(channels),
+            "-ar", str(samplerate),
+            "-loglevel", "error",
+            "-",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=stderr,
+        **subprocess_hide_window_kwargs(),
+    )
+
+
+def _start_audio_encoder(speech_path: str, samplerate: int, channels: int, stderr):
+    """Encode raw float32 samples read from stdin into ``speech_path``."""
+    return subprocess.Popen(
+        [
+            find_ffmpeg(),
+            "-nostdin",
+            "-y",
+            "-f", "f32le",
+            "-ar", str(samplerate),
+            "-ac", str(channels),
+            "-i", "-",
+            "-b:a", "320k",
+            "-loglevel", "error",
+            speech_path,
+        ],
+        stdin=subprocess.PIPE,
+        stderr=stderr,
+        **subprocess_hide_window_kwargs(),
+    )
+
+
+def _read_log(log_file) -> str:
+    """Read back what ffmpeg wrote to its stderr file."""
+    try:
+        log_file.seek(0)
+        return log_file.read().decode("utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _read_frames(stream, frames: int, channels: int):
+    """Read up to ``frames`` frames of float32 audio as a ``(channels, n)`` array."""
+    import numpy as np
+
+    data = stream.read(frames * channels * 4)
+    if not data:
+        return np.zeros((channels, 0), dtype=np.float32)
+    # A truncated final read would misalign the channel interleaving.
+    usable = len(data) - (len(data) % (channels * 4))
+    samples = np.frombuffer(data[:usable], dtype=np.float32)
+    return samples.reshape(-1, channels).T.copy()
+
+
+def _remove_partial_speech_file(speech_path: str) -> None:
+    """Drop a half-written speech file so nothing downstream picks it up."""
+    try:
+        os.remove(speech_path)
+    except OSError:
+        pass
+
+
+def _extract_speech_streaming(conn, file_path: str, speech_path: str, device: str) -> None:
+    """Separate vocals window by window, writing them out as we go."""
+    import numpy as np
+    import torch
+    from demucs import api as demucsApi
+
+    has_audio, duration = _probe_audio(file_path)
+    if not has_audio:
+        conn.send(("no_audio", file_path))
+        return
+
+    # Window start offset of the separation currently running, so the demucs
+    # per-segment callback can be reported as a position in the whole file.
+    window_offset = 0
+
+    def callback(progress):
+        try:
+            conn.send(
+                (
+                    "progress",
+                    window_offset + progress["segment_offset"],
+                    total_frames,
+                )
+            )
+        except Exception:
+            pass
+
+    separator = demucsApi.Separator(
+        device=device,
+        progress=False,
+        callback=callback,
+    )
+    samplerate = separator.samplerate
+    channels = separator.audio_channels
+    total_frames = int(duration * samplerate)
+
+    window_frames = _EXTRACTION_WINDOW_SECONDS * samplerate
+    context_frames = _EXTRACTION_CONTEXT_SECONDS * samplerate
+
+    # ffmpeg's stderr goes to temporary files rather than pipes; nothing reads
+    # the pipes while separation runs, and a chatty decode could fill them and
+    # deadlock ffmpeg.
+    decoder_log = tempfile.TemporaryFile()
+    encoder_log = tempfile.TemporaryFile()
+    decoder = _start_audio_decoder(file_path, samplerate, channels, decoder_log)
+    encoder = _start_audio_encoder(speech_path, samplerate, channels, encoder_log)
+    wrote_any = False
+
+    try:
+        buffer = np.zeros((channels, 0), dtype=np.float32)
+        buffer_start = 0  # frame offset of buffer[0] in the whole file
+        written = 0  # frames already handed to the encoder
+        at_end = False
+
+        while not at_end:
+            chunk = _read_frames(decoder.stdout, window_frames, channels)
+            at_end = chunk.shape[1] == 0
+            buffer = np.concatenate((buffer, chunk), axis=1)
+            buffer_end = buffer_start + buffer.shape[1]
+
+            # Everything but the last window keeps its trailing context back so
+            # the next window can separate it with audio on both sides.
+            write_end = buffer_end if at_end else buffer_end - context_frames
+            if write_end <= written:
+                continue
+
+            window_offset = buffer_start
+            _origin, separated = separator.separate_tensor(
+                torch.from_numpy(buffer.copy()), samplerate
+            )
+            vocals = separated["vocals"]
+            del separated, _origin
+
+            segment = vocals[:, written - buffer_start: write_end - buffer_start]
+            segment = segment.clamp(-1.0, 1.0).t().contiguous().numpy()
+            encoder.stdin.write(segment.astype(np.float32).tobytes())
+            wrote_any = wrote_any or segment.shape[0] > 0
+            written = write_end
+            del vocals, segment
+
+            keep_from = max(buffer_start, written - context_frames)
+            buffer = buffer[:, keep_from - buffer_start:].copy()
+            buffer_start = keep_from
+
+        decoder.stdout.close()
+        decoder_error = _read_log(decoder_log)
+        if decoder.wait() != 0:
+            raise RuntimeError(f"ffmpeg failed to decode audio: {decoder_error}")
+    finally:
+        if decoder.poll() is None:
+            decoder.kill()
+        try:
+            encoder.stdin.close()
+        except OSError:
+            pass
+        encoder_error = _read_log(encoder_log)
+        encoder_returncode = encoder.wait()
+        decoder_log.close()
+        encoder_log.close()
+
+    if not wrote_any:
+        # The container advertised an audio stream but decoded to nothing.
+        _remove_partial_speech_file(speech_path)
+        conn.send(("no_audio", file_path))
+        return
+
+    if encoder_returncode != 0:
+        _remove_partial_speech_file(speech_path)
+        raise RuntimeError(f"ffmpeg failed to write extracted speech: {encoder_error}")
+
+    conn.send(("done", None))
 
 
 def _speech_extraction_worker(conn, file_path: str, speech_path: str, device: str) -> None:
     """Extract speech with demucs in a dedicated process.
     """
     try:
-        def callback(progress):
-            try:
-                conn.send(
-                    ("progress", progress["segment_offset"], progress["audio_length"])
-                )
-            except Exception:
-                pass
-
-        separator = demucsApi.Separator(
-            device=device,
-            progress=True,
-            callback=callback,
-        )
-        _origin, separated = separator.separate_audio_file(Path(file_path))
-        demucsApi.save_audio(separated["vocals"], speech_path, separator.samplerate)
-        conn.send(("done", None))
-    except IndexError as e:
-        # File has no audio stream (e.g. a silent video). Signal the parent to
-        # skip speech extraction and transcribe the original file as-is.
-        conn.send(("no_audio", str(e)))
+        _extract_speech_streaming(conn, file_path, speech_path, device)
     except Exception as e:
         logging.error(f"Error during speech extraction: {e}", exc_info=True)
+        _remove_partial_speech_file(speech_path)
         conn.send(("error", str(e)))
     finally:
         try:
             conn.close()
         except Exception:
             pass
+
+
 from buzz.model_loader import ModelType
 from buzz.transcriber.file_transcriber import FileTranscriber
-from buzz.transcriber.openai_whisper_api_file_transcriber import (
-    OpenAIWhisperAPIFileTranscriber,
-)
 from buzz.transcriber.transcriber import FileTranscriptionTask, Segment
-from buzz.transcriber.whisper_file_transcriber import WhisperFileTranscriber
 
 
 @dataclass
@@ -106,6 +323,7 @@ class _CurrentTranscription:
     activity_token: Optional[UUID] = None
     transcriber: Optional[FileTranscriber] = None
     transcriber_thread: Optional[QThread] = None
+    downloading: bool = False
 
 
 @dataclass(frozen=True)
@@ -139,6 +357,8 @@ class FileTranscriberQueueWorker(QObject):
         # Assigned by MainWindow after construction. Duck-typed to avoid an
         # import cycle with the plugins package.
         self.plugin_manager = None
+        # Threads of canceled plugin engines that are still winding down.
+        self._detached_threads: List[QThread] = []
         # Use QueuedConnection to ensure run() is called in the correct thread context
         # and doesn't block signal handlers
         self.trigger_run.connect(self.run, Qt.ConnectionType.QueuedConnection)
@@ -159,14 +379,64 @@ class FileTranscriberQueueWorker(QObject):
 
         self.is_running = True
 
+        # URL tasks have no local path until the download completes. Prepare
+        # audio before speech extraction and plugins attempt to open the file.
+        if self.current.task.source == FileTranscriptionTask.Source.URL_IMPORT:
+            self.current.transcriber = FileTranscriber(self.current.task)
+            self._setup_download_thread()
+            return
+
+        self._start_transcription()
+
+    def _on_url_download_completed(
+        self, task: FileTranscriptionTask, activity_token: Optional[UUID]
+    ):
+        # A download given up on by cancel_task can still deliver ``completed``
+        # after the queue has finished it or moved on to another task.
+        if not self._is_current(task, activity_token):
+            return
+        if task.uid in self.canceled_tasks:
+            self._on_task_finished(task, activity_token)
+            return
+        self._cleanup_previous_transcriber()
+        self._start_transcription()
+
+    def _is_current(
+        self, task: FileTranscriptionTask, activity_token: Optional[UUID]
+    ) -> bool:
+        return (
+            task is self.current.task and activity_token == self.current.activity_token
+        )
+
+    def _finish_if_canceled(self) -> bool:
+        """Finish the current task if it was canceled while no transcriber
+        thread was running, so cancel_task had nothing to stop."""
+        if self.current.task.uid not in self.canceled_tasks:
+            return False
+        # No transcriber will report completion, so on_task_completed won't
+        # get to remove the extracted speech file.
+        self._remove_speech_file()
+        self.is_running = False
+        self._on_task_finished()
+        return True
+
+    def _start_transcription(self):
+        if self._finish_if_canceled():
+            return
+
         if self.current.task.transcription_options.extract_speech:
             status = self._setup_speech_extraction()
             if status == "error":
                 self.is_running = False
                 self._on_task_finished()
                 return
+            if self._finish_if_canceled():
+                return
 
         if not self._run_plugins():
+            return
+
+        if self._finish_if_canceled():
             return
 
         logging.debug("Starting next transcription task")
@@ -179,6 +449,8 @@ class FileTranscriberQueueWorker(QObject):
         if self.current.transcriber is not None:
             self.current.transcriber.stop()
             self.current.transcriber = None
+        self.current.transcriber_thread = None
+        self.current.downloading = False
 
     def _get_next_task(self) -> bool:
         while True:
@@ -213,10 +485,15 @@ class FileTranscriberQueueWorker(QObject):
         status = self._extract_speech(str(task_file_path), str(speech_path), device)
 
         if status == "error":
-            self.task_error.emit(
-                self.current.task,
-                _("Speech extraction failed! Check your internet connection \u2014 a model may need to be downloaded."),
-            )
+            # A terminated child can't remove its half-written output.
+            _remove_partial_speech_file(str(speech_path))
+            # Canceling kills the extraction process, which also reads as an
+            # error here. Reporting it would overwrite the canceled status.
+            if self.current.task.uid not in self.canceled_tasks:
+                self.task_error.emit(
+                    self.current.task,
+                    _("Speech extraction failed! Check your internet connection \u2014 a model may need to be downloaded."),
+                )
         elif status == "ok":
             self.speech_path = speech_path
             if not self.current.task.original_file_path:
@@ -249,6 +526,13 @@ class FileTranscriberQueueWorker(QObject):
         return True
 
     def _create_transcriber(self):
+        # Imported here rather than at module level: they pull in openai, torch and
+        # transformers, which would otherwise add seconds to app startup.
+        from buzz.transcriber.openai_whisper_api_file_transcriber import (
+            OpenAIWhisperAPIFileTranscriber,
+        )
+        from buzz.transcriber.whisper_file_transcriber import WhisperFileTranscriber
+
         model_type = self.current.task.transcription_options.model.model_type
         if model_type == ModelType.OPEN_AI_WHISPER_API:
             self.current.transcriber = OpenAIWhisperAPIFileTranscriber(
@@ -261,43 +545,95 @@ class FileTranscriberQueueWorker(QObject):
             or model_type == ModelType.FASTER_WHISPER
         ):
             self.current.transcriber = WhisperFileTranscriber(task=self.current.task)
+        elif model_type == ModelType.PLUGIN:
+            from buzz.transcriber.plugin_file_transcriber import PluginFileTranscriber
+
+            self.current.transcriber = PluginFileTranscriber(task=self.current.task)
         else:
             raise Exception(f"Unknown model type: {model_type}")
 
-    def _setup_transcriber_thread(self):
-        self.current.transcriber_thread = QThread(self)
+    def _create_transcriber_thread(self, started_slot):
+        """Move the current transcriber to a new thread that runs
+        ``started_slot`` and cleans both up once the transcriber reports."""
+        transcriber = self.current.transcriber
+        thread = QThread(self)
+        self.current.transcriber_thread = thread
 
-        self.current.transcriber.moveToThread(self.current.transcriber_thread)
+        transcriber.moveToThread(thread)
 
-        self.current.transcriber_thread.started.connect(self.current.transcriber.run)
-        self.current.transcriber.completed.connect(self.current.transcriber_thread.quit)
-        self.current.transcriber.error.connect(self.current.transcriber_thread.quit)
+        thread.started.connect(started_slot)
+        transcriber.completed.connect(thread.quit)
+        transcriber.error.connect(thread.quit)
 
-        self.current.transcriber.completed.connect(self.current.transcriber.deleteLater)
-        self.current.transcriber.error.connect(self.current.transcriber.deleteLater)
-        self.current.transcriber_thread.finished.connect(
-            self.current.transcriber_thread.deleteLater
-        )
+        transcriber.completed.connect(transcriber.deleteLater)
+        transcriber.error.connect(transcriber.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        return thread
 
-        self.current.transcriber.progress.connect(self.on_task_progress)
-        self.current.transcriber.download_progress.connect(
-            self.on_task_download_progress
-        )
-        self.current.transcriber.error.connect(self.on_task_error)
-
-        self.current.transcriber.completed.connect(self.on_task_completed)
+    def _setup_download_thread(self):
+        """Download URL audio on its own thread. Transcription starts from
+        _on_url_download_completed once the audio is on disk."""
+        transcriber = self.current.transcriber
+        thread = self._create_transcriber_thread(transcriber.download)
+        self.current.downloading = True
 
         task = self.current.task
         activity_token = self.current.activity_token
-        self.current.transcriber.error.connect(
-            lambda: self._on_task_finished(task, activity_token)
+        # cancel_task does not wait for a download, so the queue may have
+        # moved on by the time it reports. Drop signals for an old task.
+        transcriber.download_progress.connect(
+            lambda fraction: self._is_current(task, activity_token)
+            and self.on_task_download_progress(fraction)
         )
-        self.current.transcriber.completed.connect(
+        transcriber.error.connect(
+            lambda error: self._is_current(task, activity_token)
+            and self.on_task_error(error)
+        )
+        transcriber.error.connect(lambda: self._on_task_finished(task, activity_token))
+        transcriber.completed.connect(
+            lambda: self._on_url_download_completed(task, activity_token)
+        )
+
+        self.task_started.emit(task)
+        thread.start()
+
+    def _setup_transcriber_thread(self):
+        transcriber = self.current.transcriber
+        thread = self._create_transcriber_thread(transcriber.run)
+
+        task = self.current.task
+        activity_token = self.current.activity_token
+
+        # A canceled plugin engine is not waited for (see cancel_task), so its
+        # signals can arrive after the queue moved on. Drop those.
+        transcriber.progress.connect(
+            lambda progress: self._is_current(task, activity_token)
+            and self.on_task_progress(progress)
+        )
+        transcriber.download_progress.connect(
+            lambda fraction: self._is_current(task, activity_token)
+            and self.on_task_download_progress(fraction)
+        )
+        transcriber.error.connect(
+            lambda error: self._is_current(task, activity_token)
+            and self.on_task_error(error)
+        )
+        transcriber.completed.connect(
+            lambda segments: self._is_current(task, activity_token)
+            and self.on_task_completed(segments)
+        )
+
+        transcriber.error.connect(lambda: self._on_task_finished(task, activity_token))
+        transcriber.completed.connect(
             lambda: self._on_task_finished(task, activity_token)
         )
 
-        self.task_started.emit(self.current.task)
-        self.current.transcriber_thread.start()
+        # A URL task already announced its start with the download phase.
+        # Announcing again would reset time_started and could overwrite a
+        # status written between the two phases.
+        if task.source != FileTranscriptionTask.Source.URL_IMPORT:
+            self.task_started.emit(task)
+        thread.start()
 
     def _extract_speech(self, file_path: str, speech_path: str, device: str) -> str:
         """Run demucs speech extraction in a separate process.
@@ -419,12 +755,51 @@ class FileTranscriberQueueWorker(QObject):
             if transcriber is not None:
                 transcriber.stop()
 
+            if self.current.downloading:
+                # The download stops at its next yt-dlp progress update, or at
+                # once if ffmpeg is converting. yt-dlp can't be interrupted
+                # while it resolves the URL, so don't block the GUI thread
+                # waiting: release the queue now and let the thread wind down.
+                # Its late signals are ignored because the task is no longer
+                # current.
+                self._on_task_finished(task, activity_token)
+                return
+
+            if transcriber_thread is not None and self._is_plugin_transcriber(
+                transcriber
+            ):
+                # Plugin engines run in this process and stop cooperatively,
+                # possibly only after a long step such as loading a model.
+                # Terminating a thread running Python code can deadlock the
+                # app, so release the queue now and let the thread finish.
+                self._detach_thread(transcriber_thread)
+                self._on_task_finished(task, activity_token)
+                return
+
             if transcriber_thread is not None:
                 if not transcriber_thread.wait(5000):
                     logging.warning("Transcriber thread did not terminate gracefully")
                     transcriber_thread.terminate()
                     transcriber_thread.wait()
+                    if transcriber is not None:
+                        transcriber.remove_temporary_files()
                     self._on_task_finished(task, activity_token)
+
+    @staticmethod
+    def _is_plugin_transcriber(transcriber) -> bool:
+        from buzz.transcriber.plugin_file_transcriber import PluginFileTranscriber
+
+        return isinstance(transcriber, PluginFileTranscriber)
+
+    def _detach_thread(self, thread: QThread):
+        self._detached_threads.append(thread)
+
+        def forget():
+            if thread in self._detached_threads:
+                self._detached_threads.remove(thread)
+
+        thread.finished.connect(forget)
+        self.current.transcriber_thread = None
 
     def on_task_error(self, error: str):
         if (
@@ -442,7 +817,10 @@ class FileTranscriberQueueWorker(QObject):
 
     @pyqtSlot(tuple)
     def on_task_progress(self, progress: Tuple[int, int]):
-        if self.current.task is not None:
+        if (
+            self.current.task is not None
+            and self.current.task.uid not in self.canceled_tasks
+        ):
             self.task_progress.emit(self.current.task, progress[0] / progress[1])
 
     def on_task_download_progress(self, fraction_downloaded: float):
@@ -451,9 +829,19 @@ class FileTranscriberQueueWorker(QObject):
 
     @pyqtSlot(list)
     def on_task_completed(self, segments: List[Segment]):
-        if self.current.task is not None:
+        # A transcriber that raced past cancellation still emits ``completed``.
+        # Dropping it here keeps a canceled task from being overwritten as
+        # completed in the UI and the database.
+        if self.current.task is not None and self.current.task.uid in self.canceled_tasks:
+            logging.debug(
+                "Ignoring completion of canceled task %s", self.current.task.uid
+            )
+        elif self.current.task is not None:
             self.task_completed.emit(self.current.task, segments)
 
+        self._remove_speech_file()
+
+    def _remove_speech_file(self):
         if self.speech_path is not None:
             try:
                 Path(self.speech_path).unlink()
@@ -466,6 +854,14 @@ class FileTranscriberQueueWorker(QObject):
         self.tasks_queue.put(None)
         if self.current.transcriber is not None:
             self.current.transcriber.stop()
+
+        # Give canceled plugin engines a moment to return before Qt shuts down.
+        for thread in list(self._detached_threads):
+            try:
+                thread.wait(10000)
+            except RuntimeError:  # already deleted
+                pass
+        self._detached_threads.clear()
 
         # Terminate the speech extraction process if one is still running.
         self._terminate_speech_extractor_process()

@@ -32,6 +32,12 @@ def _valid_audio(num_samples: int = 16_000) -> SpeakerDiarizationAudio:
     )
 
 
+@pytest.fixture(autouse=True)
+def isolate_nemo_memory_patch(monkeypatch):
+    # The fake torch module cannot load NeMo. Its batching is tested separately.
+    monkeypatch.setattr("buzz.transcriber.nemo_memory_patch.patch_nemo_memory_use", MagicMock())
+
+
 def _fake_torch():
     """Return a minimal fake torch module."""
     torch = types.ModuleType("torch")

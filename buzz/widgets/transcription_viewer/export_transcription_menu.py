@@ -7,6 +7,7 @@ from PyQt6.QtWidgets import QWidget, QMenu, QFileDialog, QMessageBox
 from buzz.db.entity.transcription import Transcription
 from buzz.db.service.transcription_service import TranscriptionService
 from buzz.locale import _
+from buzz.paths import resolve_document_portal_path, safe_filename_component
 from buzz.transcriber.file_transcriber import write_output
 from buzz.transcriber.docx_writer import write_speaker_docx
 from buzz.transcriber.transcriber import (
@@ -102,13 +103,22 @@ class ExportTranscriptionMenu(QMenu):
 
         if output_file_path == "":
             return
+        output_file_path = resolve_document_portal_path(output_file_path)
 
-        write_output(
-            path=output_file_path,
-            segments=segments,
-            output_format=output_format,
-            segment_key=segment_key
-        )
+        try:
+            write_output(
+                path=output_file_path,
+                segments=segments,
+                output_format=output_format,
+                segment_key=segment_key
+            )
+        except Exception as exc:
+            logging.exception("Failed to export transcription")
+            QMessageBox.critical(
+                self,
+                _("Export Failed"),
+                str(exc),
+            )
 
     def _refresh_speaker_docx_action(self):
         segments = self.transcription_service.get_transcription_segments(
@@ -139,11 +149,12 @@ class ExportTranscriptionMenu(QMenu):
 
         source_path = self.transcription.file or "transcript"
         source_directory = os.path.dirname(source_path)
-        source_stem = (
+        source_title = (
             self.transcription.name
             or os.path.splitext(os.path.basename(source_path))[0]
             or "transcript"
         )
+        source_stem = safe_filename_component(source_title)
         default_path = os.path.join(
             source_directory,
             f"{source_stem}_speakers.docx",
@@ -156,13 +167,14 @@ class ExportTranscriptionMenu(QMenu):
         )
         if not output_file_path:
             return
+        output_file_path = resolve_document_portal_path(output_file_path)
         if not output_file_path.lower().endswith(".docx"):
             output_file_path += ".docx"
 
         try:
             write_speaker_docx(
                 output_file_path,
-                source_stem,
+                source_title,
                 segments,
                 include_timestamps=(
                     timestamp_choice == QMessageBox.StandardButton.Yes

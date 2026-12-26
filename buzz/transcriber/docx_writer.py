@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import re
 import zipfile
 from xml.sax.saxutils import escape
 
@@ -79,11 +80,7 @@ class DocxWriter:
         self._paragraphs.append(_paragraph_xml(runs))
 
     def write(self, out_path: str) -> None:
-        document_xml = _DOCUMENT_TEMPLATE.format(body="".join(self._paragraphs))
-        with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as docx:
-            docx.writestr("[Content_Types].xml", _CONTENT_TYPES_XML)
-            docx.writestr("_rels/.rels", _RELS_XML)
-            docx.writestr("word/document.xml", document_xml)
+        _write_docx_package(out_path, self._paragraphs)
 
 
 def write_plain_docx(
@@ -238,3 +235,16 @@ def _heading_xml(text: str) -> str:
         '<w:r><w:rPr><w:b/><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr>'
         f'<w:t xml:space="preserve">{escape(text)}</w:t></w:r></w:p>'
     )
+
+
+def _write_docx_package(out_path: str, paragraphs: list[str]) -> None:
+    document_xml = _DOCUMENT_TEMPLATE.format(body="".join(paragraphs))
+    # XML escaping leaves characters forbidden by XML 1.0 intact. A single
+    # pasted vertical tab can otherwise make the entire transcript unreadable.
+    document_xml = re.sub(
+        r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", " ", document_xml
+    )
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as docx:
+        docx.writestr("[Content_Types].xml", _CONTENT_TYPES_XML)
+        docx.writestr("_rels/.rels", _RELS_XML)
+        docx.writestr("word/document.xml", document_xml)

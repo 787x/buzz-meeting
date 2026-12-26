@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 from buzz.db.entity.entity import Entity
 from buzz.model_loader import ModelType
+from buzz.paths import safe_filename_component
 from buzz.settings.settings import Settings
 from buzz.transcriber.transcriber import OutputFormat, Task, FileTranscriptionTask
 
@@ -16,8 +17,8 @@ class Transcription(Entity):
     model_type: str = ModelType.WHISPER.value
     whisper_model_size: str | None = None
     hugging_face_model_id: str | None = None
-    word_level_timings: str | None = None
-    extract_speech: str | None = None
+    word_level_timings: int | None = None
+    extract_speech: int | None = None
     language: str | None = None
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     error_message: str | None = None
@@ -32,6 +33,11 @@ class Transcription(Entity):
     url: str | None = None
     name: str | None = None
     notes: str | None = None
+    metadata: str = "[]"
+    # Transcription engines provided by plugins (model_type "Plugin")
+    plugin_engine_id: str | None = None
+    plugin_model_id: str | None = None
+    plugin_options: str | None = None  # JSON object of the engine's options
 
     @property
     def id_as_uuid(self):
@@ -46,7 +52,9 @@ class Transcription(Entity):
         output_format: OutputFormat,
         output_directory: str | None = None,
     ):
-        input_file_name = os.path.splitext(os.path.basename(self.file))[0]
+        input_file_name = safe_filename_component(
+            self.name or os.path.splitext(os.path.basename(self.file))[0]
+        )
 
         date_time_now = datetime.datetime.now().strftime("%d-%b-%Y %H-%M-%S")
 
@@ -57,7 +65,11 @@ class Transcription(Entity):
             .replace("{{ task }}", self.task)
             .replace("{{ language }}", self.language or "")
             .replace("{{ model_type }}", self.model_type)
-            .replace("{{ model_size }}", self.whisper_model_size or "")
+            .replace(
+                "{{ model_size }}",
+                self.whisper_model_size
+                or safe_filename_component(self.plugin_model_id or "", fallback=""),
+            )
             .replace("{{ date_time }}", date_time_now)
             + f".{output_format.value}"
         )

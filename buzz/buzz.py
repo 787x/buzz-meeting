@@ -4,7 +4,6 @@ import multiprocessing
 import os
 import platform
 import sys
-from pathlib import Path
 from typing import TextIO
 
 # Set up CUDA library paths before any torch imports
@@ -107,4 +106,6 @@ def main():
     app = Application(sys.argv)
     parse_command_line(app)
     app.show_main_window()
+    # Release the window and its Qt children while the event loop can process deferred deletes.
+    app.aboutToQuit.connect(app.window.deleteLater)
     sys.exit(app.exec())

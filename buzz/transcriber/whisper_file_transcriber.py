@@ -10,7 +10,6 @@ from dataclasses import dataclass
 # Preload CUDA libraries before importing torch - required for subprocess contexts
 from buzz import cuda_setup  # noqa: F401
 
-import torch
 import platform
 from platformdirs import user_cache_dir
 from multiprocessing.connection import Connection, wait
@@ -20,10 +19,9 @@ from typing import Optional, List
 import psutil
 from PyQt6.QtCore import QObject, QThread, pyqtSlot
 
-from buzz import whisper_audio
+from buzz import metadata_cache, whisper_audio
 from buzz.conn import pipe_stderr
 from buzz.model_loader import ModelType, map_language_to_mms
-from buzz.transformers_whisper import TransformersTranscriber
 from buzz.transcriber.file_transcriber import FileTranscriber
 from buzz.transcriber.transcriber import (
     FileTranscriptionTask,
@@ -31,13 +29,16 @@ from buzz.transcriber.transcriber import (
     Task,
     DEFAULT_WHISPER_TEMPERATURE,
 )
-from buzz.transcriber.whisper_cpp import WhisperCpp
+from buzz.transcriber.cuda_device import cuda_works
 
 import av
-import faster_whisper
-import whisper
-import stable_whisper
-from stable_whisper import WhisperResult
+
+# Every transcription runs in a freshly spawned process that imports this
+# module first. The engine libraries (torch, transformers, faster_whisper,
+# whisper, stable_whisper) together take seconds to import, which on short
+# files is more than the transcription itself, so each engine imports only
+# what it needs inside its own transcribe_* method. Keep them out of the
+# module level: a whisper.cpp job, for one, needs none of them.
 
 PROGRESS_REGEX = re.compile(r"\d+(\.\d+)?%")
 
@@ -155,9 +156,6 @@ class WhisperFileTranscriber(FileTranscriber):
             "Starting whisper file transcription, task = %s", self.transcription_task
         )
 
-        if torch.cuda.is_available():
-            logging.debug(f"CUDA version detected: {torch.version.cuda}")
-
         with self._lifecycle_lock:
             if self.stopped:
                 raise Exception("Transcription was canceled")
@@ -220,7 +218,7 @@ class WhisperFileTranscriber(FileTranscriber):
         if self.current_process.exitcode != 0:
             # Check if the process was terminated (likely due to cancellation)
             # Exit codes 124-128 are often used for termination signals
-            if self.current_process.exitcode in [
+            if self.current_process.exitcode < 0 or self.current_process.exitcode in [
                 124,
                 125,
                 126,
@@ -376,6 +374,8 @@ class WhisperFileTranscriber(FileTranscriber):
             # Check if the file has audio streams before processing
             check_file_has_audio_stream(task.file_path)
 
+            cls._import_engine_libraries(task.transcription_options.model.model_type)
+
             with pipe_stderr(stderr_conn):
                 model_type = task.transcription_options.model.model_type
                 if detailed and model_type == ModelType.FASTER_WHISPER:
@@ -437,8 +437,32 @@ class WhisperFileTranscriber(FileTranscriber):
             stderr_conn.send(WhisperFileTranscriber.READ_LINE_THREAD_STOP_TOKEN + "\n")
             raise
 
+    @staticmethod
+    def _import_engine_libraries(model_type: ModelType) -> None:
+        """Import the libraries of one engine before stderr is piped to the parent.
+
+        Some bind to the stderr they find at import time: transformers keeps a
+        reference to ``sys.stderr.flush``, which the pipe writer does not have.
+        Imported here, they get the real stream, as they did when this module
+        imported them all.
+        """
+        if model_type == ModelType.WHISPER_CPP:
+            import buzz.transcriber.whisper_cpp  # noqa: F401
+        elif model_type == ModelType.HUGGING_FACE:
+            import buzz.transformers_whisper  # noqa: F401
+        elif model_type == ModelType.FASTER_WHISPER:
+            import faster_whisper  # noqa: F401
+            import torch  # noqa: F401
+        elif model_type == ModelType.WHISPER:
+            import stable_whisper  # noqa: F401
+            import torch  # noqa: F401
+            import whisper  # noqa: F401
+
     @classmethod
     def transcribe_whisper_cpp(cls, task: FileTranscriptionTask) -> List[Segment]:
+        # Imported here as it probes Vulkan devices on import
+        from buzz.transcriber.whisper_cpp import WhisperCpp
+
         return WhisperCpp.transcribe(task)
 
     @classmethod
@@ -448,6 +472,8 @@ class WhisperFileTranscriber(FileTranscriber):
                 "Hugging Face model is not available locally. "
                 "The model download did not complete, try downloading it again."
             )
+
+        from buzz.transformers_whisper import TransformersTranscriber
 
         model = TransformersTranscriber(task.model_path)
 
@@ -479,10 +505,11 @@ class WhisperFileTranscriber(FileTranscriber):
             word_timestamps=word_timestamps,
             initial_prompt=initial_prompt,
         )
+        metadata_cache.save_metadata(task.uid, metadata_cache.HUGGING_FACE, result)
         return [
             Segment(
-                start=int(segment.get("start") * 1000),
-                end=int(segment.get("end") * 1000),
+                start=round(segment.get("start") * 1000),
+                end=round(segment.get("end") * 1000),
                 text=segment.get("text"),
                 translation="",
             )
@@ -499,8 +526,8 @@ class WhisperFileTranscriber(FileTranscriber):
                 for word in segment.words:
                     segments.append(
                         Segment(
-                            start=int(word.start * 1000),
-                            end=int(word.end * 1000),
+                            start=round(word.start * 1000),
+                            end=round(word.end * 1000),
                             text=word.word,
                             translation="",
                         )
@@ -508,8 +535,8 @@ class WhisperFileTranscriber(FileTranscriber):
             else:
                 segments.append(
                     Segment(
-                        start=int(segment.start * 1000),
-                        end=int(segment.end * 1000),
+                        start=round(segment.start * 1000),
+                        end=round(segment.end * 1000),
                         text=segment.text,
                         translation="",
                     )
@@ -549,6 +576,9 @@ class WhisperFileTranscriber(FileTranscriber):
 
     @classmethod
     def _run_faster_whisper(cls, task: FileTranscriptionTask, *, detailed: bool):
+        import faster_whisper
+        import torch
+
         # Use the already-resolved local model path so we never hit the network
         model_size_or_path = task.model_path
         if not model_size_or_path:
@@ -556,7 +586,6 @@ class WhisperFileTranscriber(FileTranscriber):
                 "Faster Whisper model is not available locally. "
                 "Check BUZZ_MODEL_ROOT and download the model into that cache first."
             )
-            return []
 
         model_root_dir = user_cache_dir("Buzz")
         model_root_dir = os.path.join(model_root_dir, "models")
@@ -566,12 +595,11 @@ class WhisperFileTranscriber(FileTranscriber):
             os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
         device = "auto"
-        if torch.cuda.is_available() and torch.version.cuda < "12":
-            logging.debug("Unsupported CUDA version (<12), using CPU")
+        if not cuda_works():
+            logging.debug("CUDA not available or not functional, using CPU")
             device = "cpu"
-
-        if not torch.cuda.is_available():
-            logging.debug("CUDA is not available, using CPU")
+        elif torch.version.cuda < "12":
+            logging.debug("Unsupported CUDA version (<12), using CPU")
             device = "cpu"
 
         if force_cpu != "false":
@@ -613,7 +641,7 @@ class WhisperFileTranscriber(FileTranscriber):
                 word_timestamps=True,
             )
         else:
-            whisper_segments, _ = batched_model.transcribe(
+            whisper_segments, info = batched_model.transcribe(
                 **common_options,
                 # Prevent crash on Windows https://github.com/SYSTRAN/faster-whisper/issues/71#issuecomment-1526263764
                 temperature=0
@@ -621,27 +649,37 @@ class WhisperFileTranscriber(FileTranscriber):
                 else DEFAULT_WHISPER_TEMPERATURE,
                 word_timestamps=task.transcription_options.word_level_timings,
             )
+            whisper_segments = list(whisper_segments)
+            metadata_cache.save_metadata(
+                task.uid, metadata_cache.FASTER_WHISPER,
+                {"info": info, "segments": whisper_segments},
+            )
         return whisper_segments
 
     @classmethod
     def transcribe_openai_whisper(cls, task: FileTranscriptionTask) -> List[Segment]:
+        import stable_whisper
+
         model = cls._load_openai_whisper_model(task)
 
         if task.transcription_options.word_level_timings:
             stable_whisper.modify_model(model)
-            result: WhisperResult = model.transcribe(
+            result: stable_whisper.WhisperResult = model.transcribe(
                 audio=whisper_audio.load_audio(task.file_path),
                 language=task.transcription_options.language,
                 task=task.transcription_options.task.value,
                 temperature=DEFAULT_WHISPER_TEMPERATURE,
                 initial_prompt=task.transcription_options.initial_prompt,
                 no_speech_threshold=0.4,
-                fp16=False,
+                fp16=model.device.type == "cuda",
+            )
+            metadata_cache.save_metadata(
+                task.uid, metadata_cache.OPENAI_WHISPER, result.to_dict()
             )
             return [
                 Segment(
-                    start=int(word.start * 1000),
-                    end=int(word.end * 1000),
+                    start=round(word.start * 1000),
+                    end=round(word.end * 1000),
                     text=word.word.strip(),
                     translation="",
                 )
@@ -656,13 +694,14 @@ class WhisperFileTranscriber(FileTranscriber):
             temperature=task.transcription_options.temperature,
             initial_prompt=task.transcription_options.initial_prompt,
             verbose=False,
-            fp16=False,
+            fp16=model.device.type == "cuda",
         )
+        metadata_cache.save_metadata(task.uid, metadata_cache.OPENAI_WHISPER, result)
         segments = result.get("segments")
         return [
             Segment(
-                start=int(segment.get("start") * 1000),
-                end=int(segment.get("end") * 1000),
+                start=round(segment.get("start") * 1000),
+                end=round(segment.get("end") * 1000),
                 text=segment.get("text"),
                 translation="",
             )
@@ -673,9 +712,11 @@ class WhisperFileTranscriber(FileTranscriber):
     def transcribe_openai_whisper_detailed(
         cls, task: FileTranscriptionTask
     ) -> DetailedTranscriptionResult:
+        import stable_whisper
+
         model = cls._load_openai_whisper_model(task)
         stable_whisper.modify_model(model)
-        result: WhisperResult = model.transcribe(
+        result: stable_whisper.WhisperResult = model.transcribe(
             audio=whisper_audio.load_audio(task.file_path),
             language=task.transcription_options.language,
             task=task.transcription_options.task.value,
@@ -714,11 +755,13 @@ class WhisperFileTranscriber(FileTranscriber):
 
     @classmethod
     def _load_openai_whisper_model(cls, task: FileTranscriptionTask):
+        import torch
+        import whisper
         force_cpu = os.getenv("BUZZ_FORCE_CPU", "false")
         if force_cpu != "false":
             os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
-        use_cuda = torch.cuda.is_available() and force_cpu == "false"
+        use_cuda = cuda_works() and force_cpu == "false"
 
         device = "cuda" if use_cuda else "cpu"
 
@@ -766,6 +809,7 @@ class WhisperFileTranscriber(FileTranscriber):
             self.deleteLater()
 
     def stop(self):
+        super().stop()
         with self._lifecycle_lock:
             # This is a durable request, including before process publication.
             self.stopped = True

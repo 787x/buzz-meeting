@@ -2,7 +2,8 @@ import uuid
 from uuid import UUID
 import pytest
 from pytestqt.qtbot import QtBot
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QEvent
+from PyQt6.QtGui import QFocusEvent
 from PyQt6.QtSql import QSqlRecord
 
 from buzz.db.entity.transcription import Transcription
@@ -13,7 +14,6 @@ from buzz.widgets.transcription_viewer.transcription_segments_editor_widget impo
     TranscriptionSegmentsEditorWidget,
     TranscriptionSegmentModel,
     TimeStampLineEdit,
-    TimeStampDelegate,
     TimeStampEditorDelegate,
     WordWrapDelegate,
     CustomTextEdit,
@@ -50,6 +50,15 @@ class TestParseTimestamp:
         result = parse_timestamp("01:23:45")
         expected = 1 * 3600 * 1000 + 23 * 60 * 1000 + 45 * 1000
         assert result == expected
+
+    def test_parse_timestamp_short_fraction(self):
+        """Test fractions with fewer than three digits are read as decimals"""
+        assert parse_timestamp("00:00:05.5") == 5500
+        assert parse_timestamp("1:23.45") == 83450
+
+    def test_parse_timestamp_long_fraction(self):
+        """Test fractions with more than three digits are truncated to ms"""
+        assert parse_timestamp("00:00:05.1234") == 5123
 
     def test_parse_timestamp_with_whitespace(self):
         """Test parsing with leading/trailing whitespace"""
@@ -141,6 +150,18 @@ class TestTimeStampLineEdit:
         # Text should still be valid
         assert len(widget.text()) > 0
 
+    def test_focus_out_reads_short_fraction_as_decimal(self, qtbot: QtBot):
+        widget = TimeStampLineEdit()
+        qtbot.add_widget(widget)
+
+        widget.set_milliseconds(5000)
+        widget.clear()
+        qtbot.keyClicks(widget, "00:00:05.5")
+        widget.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
+
+        assert widget.get_milliseconds() == 5500
+        assert widget.text() == "00:00:05.500"
+
     def test_validator_rejects_invalid_characters(self, qtbot: QtBot):
         """Test that validator rejects invalid characters"""
         widget = TimeStampLineEdit()
@@ -151,22 +172,6 @@ class TestTimeStampLineEdit:
         # The validator is set up but text might still be set
         # We're mainly testing that the validator exists and works
         assert hasattr(widget, 'validator')
-
-
-class TestTimeStampDelegate:
-    """Test the TimeStampDelegate"""
-
-    def test_display_text_formatting(self):
-        """Test that displayText formats milliseconds correctly"""
-        delegate = TimeStampDelegate()
-
-        # Test formatting
-        from PyQt6.QtCore import QLocale
-        locale = QLocale()
-
-        result = delegate.displayText(5000, locale)
-        assert len(result) > 0
-        assert ":" in result
 
 
 class TestTimeStampEditorDelegate:
@@ -271,6 +276,42 @@ class TestTranscriptionSegmentModel:
 
         assert model.tableName() == "transcription_segment"
         assert model.editStrategy() == model.EditStrategy.OnFieldChange
+
+    def test_metadata_is_shown_as_key_value_tooltip(
+        self,
+        transcription_dao,
+        transcription_segment_dao,
+    ):
+        transcription_id = uuid.uuid4()
+        transcription_dao.insert(
+            Transcription(
+                id=str(transcription_id),
+                status="completed",
+                file=test_audio_path,
+                task=Task.TRANSCRIBE.value,
+                model_type=ModelType.WHISPER.value,
+                whisper_model_size=WhisperModelSize.TINY.value,
+            )
+        )
+        transcription_segment_dao.insert(
+            TranscriptionSegment(
+                40,
+                299,
+                "Repeated phrase",
+                "",
+                str(transcription_id),
+                metadata='[{"review_reason": "Possible repetition loop"}, '
+                         '{"confidence": "0.21"}]',
+            )
+        )
+        model = TranscriptionSegmentModel(transcription_id)
+        model.select()
+        index = model.index(0, Column.TEXT.value)
+
+        tooltip = model.data(index, Qt.ItemDataRole.ToolTipRole)
+        assert tooltip == (
+            "review_reason: Possible repetition loop\nconfidence: 0.21"
+        )
 
 
 class TestTranscriptionSegmentsEditorWidget:
@@ -475,6 +516,89 @@ class TestTranscriptionSegmentsEditorWidget:
         qtbot.add_widget(widget)
 
         assert hasattr(widget, 'timestamp_being_edited')
+
+    @staticmethod
+    def enter_timestamp(widget, row: int, column: Column, text: str):
+        """Types a time into the cell's editor and commits it"""
+        from PyQt6.QtWidgets import QStyleOptionViewItem
+
+        index = widget.model().index(row, column.value)
+        delegate = widget.itemDelegateForColumn(column.value)
+        editor = delegate.createEditor(widget.viewport(), QStyleOptionViewItem(), index)
+        delegate.setEditorData(editor, index)
+        editor.setText(text)
+        delegate.setModelData(editor, widget.model(), index)
+
+    @staticmethod
+    def saved_times(transcription, transcription_segment_dao):
+        return [
+            (segment.start_time, segment.end_time)
+            for segment in transcription_segment_dao.get_segments(
+                transcription.id_as_uuid
+            )
+        ]
+
+    def test_timestamp_edit_moves_overlapped_neighbours(
+        self, qtbot: QtBot, transcription, translator, transcription_segment_dao
+    ):
+        """A start or end inside a neighbouring segment moves its end or start"""
+        widget = TranscriptionSegmentsEditorWidget(
+            transcription_id=uuid.UUID(hex=transcription.id),
+            translator=translator,
+            parent=None,
+        )
+        qtbot.add_widget(widget)
+
+        self.enter_timestamp(widget, 1, Column.START, "00:00:00.100")
+        self.enter_timestamp(widget, 1, Column.END, "00:00:00.800")
+
+        assert self.saved_times(transcription, transcription_segment_dao) == [
+            (40, 100),
+            (100, 800),
+            (800, 1000),
+        ]
+
+    def test_timestamp_edit_keeps_previous_segment_valid(
+        self, qtbot: QtBot, transcription, translator, transcription_segment_dao
+    ):
+        """A start at or before the previous segment's start is ignored"""
+        widget = TranscriptionSegmentsEditorWidget(
+            transcription_id=uuid.UUID(hex=transcription.id),
+            translator=translator,
+            parent=None,
+        )
+        qtbot.add_widget(widget)
+
+        # The previous segment, 40 to 299, would end before or as it starts
+        self.enter_timestamp(widget, 1, Column.START, "00:00:00.020")
+        self.enter_timestamp(widget, 1, Column.START, "00:00:00.040")
+
+        assert self.saved_times(transcription, transcription_segment_dao) == [
+            (40, 299),
+            (299, 600),
+            (600, 1000),
+        ]
+
+    def test_timestamp_edit_keeps_next_segment_valid(
+        self, qtbot: QtBot, transcription, translator, transcription_segment_dao
+    ):
+        """An end at or after the next segment's end is ignored"""
+        widget = TranscriptionSegmentsEditorWidget(
+            transcription_id=uuid.UUID(hex=transcription.id),
+            translator=translator,
+            parent=None,
+        )
+        qtbot.add_widget(widget)
+
+        # The next segment, 600 to 1000, would start after or as it ends
+        self.enter_timestamp(widget, 1, Column.END, "00:00:01.200")
+        self.enter_timestamp(widget, 1, Column.END, "00:00:01.000")
+
+        assert self.saved_times(transcription, transcription_segment_dao) == [
+            (40, 299),
+            (299, 600),
+            (600, 1000),
+        ]
 
     def test_enter_key_triggers_editing(self, qtbot: QtBot, transcription, translator):
         """Test that Enter key triggers editing"""

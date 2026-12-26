@@ -1,3 +1,7 @@
+# 历史路线图（已归档）
+
+以下 PR 编号和顺序仅作历史参考。当前三阶段计划见[项目说明](../../README.md#开发阶段)和[工程基线](BASELINE.md)。
+
 # Buzz Meeting Fork Roadmap
 
 The roadmap sequences small, reviewable changes that preserve upstream

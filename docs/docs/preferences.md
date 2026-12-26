@@ -7,6 +7,25 @@ Open the Preferences window from the Menu bar, or click `Ctrl/Cmd + ,`.
 
 ## General Preferences
 
+### System tray
+
+Enable **Minimize to system tray** to keep Buzz running in the system tray when
+you minimize its main window. Enable **Close to system tray** to keep it running
+when you close the main window. Folder Watch and queued transcriptions continue
+while the window is hidden.
+
+Click the Buzz tray icon or choose **Show Buzz** from its menu to restore the
+window. Choose **Quit** from the tray menu to stop Buzz and close its workers.
+
+Both options are off by default and require an available system tray. Buzz uses
+its usual minimize and close behavior when the system tray is unavailable.
+
+**Minimize to system tray** is not available on Linux Wayland sessions, because
+Wayland does not let applications detect when their window is minimized. Use
+**Close to system tray** instead.
+
+This feature is available since `1.4.6`.
+
 ### OpenAI API preferences
 
 **API Key** - key to authenticate your requests to OpenAI API. To get API key from OpenAI see [this article](https://help.openai.com/en/articles/4936850-where-do-i-find-my-openai-api-key).
@@ -58,13 +77,41 @@ processing power and more powerful hardware to work.
 
 This section lets you download new models for transcription and delete unused ones.
 
-For Whisper.cpp you can also download custom models. Select `Custom` in the model size list and paste the download url 
-to the model `.bin` file. Use the link from "download" button from the Huggingface. 
+For Whisper.cpp you can also add any number of custom models. Enter a name and then either
+add a model file that is already on your computer or download one from a URL to its `.bin`
+file (use the link from the "download" button on Huggingface). Each custom model appears by
+name in the model list so you can switch between them. See
+[Custom Whisper.cpp models](./custom_whisper_cpp_models.md) for details. This feature is available since 1.4.6.
 
 To improve transcription speed and memory usage you can select a quantized version of some 
 larger model. For example `q_5` version. Whisper.cpp base models in different quantizations are [available here](https://huggingface.co/ggerganov/whisper.cpp/tree/main). See also [custom models](https://github.com/chidiwilliams/buzz/discussions/866) discussion page for custom models in different languages.
 
 [![Model preferences](https://raw.githubusercontent.com/chidiwilliams/buzz/main/share/screenshots/buzz-3.2-model-preferences.png)](https://www.loom.com/share/cf263b099ac3481082bb56d19b7c87fe "Model preferences")
+
+## Folder Watch Preferences
+
+Folder watch lets Buzz transcribe audio and video files automatically. Buzz watches a folder and
+transcribes every new media file that appears in it, while Buzz is running.
+
+**Enable folder watch** - Turns folder watch on or off. The other options are available only when it is enabled.
+
+**Input folder** - Folder to watch for new files. Subfolders are watched too. Hidden files and folders are ignored.
+Buzz waits until a file has stopped changing for about 30 seconds before transcribing it, so files
+that are still being copied are not transcribed too early.
+
+**Output folder** - Folder where transcripts are saved. After transcription the original file is
+moved here as well, so it is not transcribed again. If a file with the same name is already there,
+the moved file gets a number, for example `Recording (1).m4a`. The subfolder structure of the input
+folder is kept. The output folder cannot be the input folder or a subfolder of it.
+
+**Delete processed files** - Deletes the original file after transcription instead of moving it to
+the output folder. Audio playback will not be available for these transcriptions.
+
+**Transcription options** - Model, task, language and export formats to use for the files found in
+the watched folder. They work the same way as for a regular file transcription.
+
+**Speaker identification** - When enabled, speakers are identified after transcription and speaker
+labels are added to the exported transcripts. Transcription will take longer. This option is available since `1.4.6`.
 
 ## Advanced Preferences
 
@@ -109,17 +156,17 @@ Defaults to [user_cache_dir](https://pypi.org/project/platformdirs/).
 
 **BUZZ_DOWNLOAD_COOKIEFILE** - Location of a [cookiefile](https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp) to use for downloading private videos or as workaround for anti-bot protection.
 
-**BUZZ_FORCE_CPU** - Will force Buzz to use CPU and not GPU, useful for setups with older GPU if that is slower than GPU or GPU has issues. Example usage `BUZZ_FORCE_CPU=true`. Available since `1.2.1`
+**BUZZ_FORCE_CPU** - Will force Buzz to use CPU and not GPU, useful for setups with older GPU if that is slower than GPU or GPU has issues. Example usage `BUZZ_FORCE_CPU=true`.
 
 **BUZZ_REDUCE_GPU_MEMORY** - Will use 8bit quantization for Huggingface, Faster Whisper and Whisper.cpp transcriptions to reduce required GPU memory. Example usage `BUZZ_REDUCE_GPU_MEMORY=true`. Available since `1.4.0`
 
-**BUZZ_MERGE_REGROUP_RULE** - Custom regroup merge rule to use when combining transcripts with word-level timings. More information on available options [in stable-ts repo](https://github.com/jianfch/stable-ts?tab=readme-ov-file#regrouping-methods). Available since `1.3.0`
+**BUZZ_MERGE_REGROUP_RULE** - Custom regroup merge rule to use when combining transcripts with word-level timings. More information on available options [in stable-ts repo](https://github.com/jianfch/stable-ts?tab=readme-ov-file#regrouping-methods).
 
-**BUZZ_DISABLE_TELEMETRY** - Buzz collects basic OS name and architecture usage statistics to better focus development efforts. This variable lets disable collection of these statistics. Example usage `BUZZ_DISABLE_TELEMETRY=true`. Available since `1.3.0`
+**BUZZ_DISABLE_TELEMETRY** - Buzz collects basic OS name and architecture usage statistics to better focus development efforts. This variable lets disable collection of these statistics. Example usage `BUZZ_DISABLE_TELEMETRY=true`.
 
 **BUZZ_DISABLE_UPDATE_CHECK** - Disable checks for updates. Example usage `BUZZ_DISABLE_UPDATE_CHECK=true`. Available since `1.4.5`
 
-**BUZZ_UPLOAD_URL** - Live recording transcripts and translations can be uploaded to a server for display on the web. Set this variable to the desired upload url. You can use [buzz-transcription-server](https://github.com/raivisdejus/buzz-transcription-server) as a server. Buzz will upload the following `json` via `POST` requests - `{"kind": "transcript", "text": "Sample transcript"}` or `{"kind": "translation", "text": "Sample translation"}`. Example usage `BUZZ_UPLOAD_URL=http://localhost:5000/upload`. Available since `1.3.0`
+**BUZZ_UPLOAD_URL** - Live recording transcripts and translations can be uploaded to a server for display on the web. Set this variable to the desired upload url. You can use [buzz-transcription-server](https://github.com/raivisdejus/buzz-transcription-server) as a server. Buzz will upload the following `json` via `POST` requests - `{"kind": "transcript", "text": "Sample transcript"}` or `{"kind": "translation", "text": "Sample translation"}`. Example usage `BUZZ_UPLOAD_URL=http://localhost:5000/upload`.
 
 **HF_ENDPOINT** - To speed up downloads in China set `HF_ENDPOINT=https://hf-mirror.com` 
 
@@ -127,4 +174,4 @@ Example of data collected by telemetry:
 ```
 Buzz: 1.3.0, locale: ('lv_LV', 'UTF-8'), system: Linux, release: 6.14.0-27-generic, machine: x86_64, version: #27~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Tue Jul 22 17:38:49 UTC 2,
 ```
-**BUZZ_PARAGRAPH_SPLIT_TIME** - Time in milliseconds of silence to split paragraphs in transcript and add two newlines when exporting the transcripts as text. Default is `2000` or 2 seconds. Available since `1.3.0`
+**BUZZ_PARAGRAPH_SPLIT_TIME** - Time in milliseconds of silence to split paragraphs in transcript and add two newlines when exporting the transcripts as text. Default is `2000` or 2 seconds.

@@ -2,12 +2,13 @@ import ast
 from dataclasses import dataclass
 from pathlib import Path
 import zipfile
+from types import SimpleNamespace
 from xml.etree import ElementTree
 
 import pytest
 
 from buzz.transcriber import docx_writer
-from buzz.transcriber.docx_writer import DocxRun, DocxWriter, write_plain_docx
+from buzz.transcriber.docx_writer import DocxRun, DocxWriter, write_plain_docx, write_speaker_docx
 
 
 _WORD_NAMESPACE = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -411,3 +412,24 @@ def test_write_speaker_docx_groups_speakers_and_formats_timestamps(tmp_path):
     assert any("● Alice" in p and "00:00:00.000" in p for p in paragraphs)
     assert any("● Unknown" in p for p in paragraphs)
     assert root.findall(".//w:br", ns)
+
+
+@pytest.mark.parametrize("writer", [write_plain_docx, write_speaker_docx])
+def test_docx_preserves_readable_text_around_invalid_xml_characters(tmp_path, writer):
+    path = tmp_path / "transcript.docx"
+    segment = SimpleNamespace(
+        text="Hello\x0bworld & <你好> 🎧",
+        speaker="Speaker\x011",
+        start_time=0,
+        end_time=1000,
+    )
+
+    writer(str(path), "Part\x0c1", [segment], include_timestamps=False)
+
+    with zipfile.ZipFile(path) as docx:
+        document = ElementTree.fromstring(docx.read("word/document.xml"))
+    text = "".join(document.itertext())
+    assert "Part 1" in text
+    assert "Hello world & <你好> 🎧" in text
+    if writer is write_speaker_docx:
+        assert "Speaker 1" in text

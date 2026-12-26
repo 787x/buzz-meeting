@@ -1,8 +1,11 @@
+import platform
+import unicodedata
 import uuid
 import sys
+import numpy as np
 import pytest
 from pytestqt.qtbot import QtBot
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
 from PyQt6.QtMultimedia import QMediaPlayer
 from unittest.mock import MagicMock, patch
 
@@ -10,12 +13,20 @@ from buzz.locale import _
 from buzz.db.entity.transcription import Transcription
 from buzz.db.entity.transcription_segment import TranscriptionSegment
 from buzz.model_loader import ModelType, WhisperModelSize
+from buzz.sounddevice_player import AudioFilePlayer
 from buzz.transcriber.transcriber import Task
+from buzz.widgets.audio_player import AudioPlayer
 from buzz.widgets.transcription_viewer.transcription_viewer_widget import (
     TranscriptionViewerWidget,
 )
 from buzz.widgets.transcription_viewer.transcription_view_mode_tool_button import ViewMode
 from tests.audio import test_audio_path
+
+# Underlying libs of speaker identification do not support intel Macs
+requires_speaker_identification = pytest.mark.skipif(
+    platform.system() == "Darwin" and platform.machine() == "x86_64",
+    reason="Speaker identification unavailable on Intel Mac",
+)
 
 
 class TestTranscriptionViewerWidgetAdditional:
@@ -46,6 +57,28 @@ class TestTranscriptionViewerWidgetAdditional:
         )
 
         return transcription_dao.find_by_id(str(id))
+
+    def test_minimum_width_fits_visible_controls(self, qtbot: QtBot, transcription, transcription_service, shortcuts):
+        """Narrowing the window must not crop the playback controls row"""
+        widget = TranscriptionViewerWidget(
+            transcription, transcription_service, shortcuts
+        )
+        qtbot.add_widget(widget)
+        widget.show()
+
+        widget.loop_controls_frame.show()
+        qtbot.waitUntil(
+            lambda: widget.minimumWidth() >= widget.loop_controls_frame.minimumSizeHint().width()
+        )
+        widget.resize(widget.MINIMUM_WIDTH, widget.height())
+        qtbot.waitUntil(
+            lambda: widget.loop_controls_frame.width() >= widget.loop_controls_frame.minimumSizeHint().width()
+        )
+
+        widget.loop_controls_frame.hide()
+        qtbot.waitUntil(lambda: widget.minimumWidth() == widget.MINIMUM_WIDTH)
+
+        widget.close()
 
     def test_toggle_audio_playback(self, qtbot: QtBot, transcription, transcription_service, shortcuts):
         """Test toggle_audio_playback method"""
@@ -209,10 +242,158 @@ class TestTranscriptionViewerWidgetAdditional:
         # Try to adjust start time to overlap with previous segment
         widget._adjust_segment_timestamp("start_time", -600)
 
-        # Should not crash and should handle overlap
-        assert hasattr(widget, '_adjust_segment_timestamp')
+        # A start of 0 would end the previous segment before it starts at 40
+        assert self.segment_times(transcription, transcription_service) == [
+            (40, 500),
+            (500, 1000),
+            (1000, 1500),
+        ]
+
+        # A start of 200 ends the previous segment there
+        widget._adjust_segment_timestamp("start_time", -300)
+
+        assert self.segment_times(transcription, transcription_service) == [
+            (40, 200),
+            (200, 1000),
+            (1000, 1500),
+        ]
 
         widget.close()
+
+    @staticmethod
+    def segment_times(transcription, transcription_service):
+        return [
+            (segment.start_time, segment.end_time)
+            for segment in transcription_service.get_transcription_segments(
+                transcription.id_as_uuid
+            )
+        ]
+
+    def test_adjust_segment_timestamp_keeps_neighbour_duration(
+        self, qtbot: QtBot, transcription, transcription_service, shortcuts
+    ):
+        """Steps that would leave a neighbouring segment with no duration are ignored"""
+        widget = TranscriptionViewerWidget(
+            transcription, transcription_service, shortcuts
+        )
+        qtbot.add_widget(widget)
+
+        # The third segment would start at 500, where the second one starts
+        widget.currently_selected_segment = widget.table_widget.model().record(2)
+        widget.decrease_segment_start()
+
+        assert self.segment_times(transcription, transcription_service) == [
+            (40, 500),
+            (500, 1000),
+            (1000, 1500),
+        ]
+
+        # The second segment would end at 1500, where the third one ends
+        widget.currently_selected_segment = widget.table_widget.model().record(1)
+        widget.increase_segment_end()
+
+        assert self.segment_times(transcription, transcription_service) == [
+            (40, 500),
+            (500, 1000),
+            (1000, 1500),
+        ]
+
+        widget.close()
+
+    @pytest.fixture()
+    def transcription_with_short_segment(
+        self, transcription_dao, transcription_segment_dao
+    ) -> Transcription:
+        """Create test transcription with a segment shorter than 0.5 s"""
+        id = uuid.uuid4()
+        transcription_dao.insert(
+            Transcription(
+                id=str(id),
+                status="completed",
+                file=test_audio_path,
+                task=Task.TRANSCRIBE.value,
+                model_type=ModelType.WHISPER.value,
+                whisper_model_size=WhisperModelSize.TINY.value,
+            )
+        )
+        transcription_segment_dao.insert(
+            TranscriptionSegment(0, 2000, "First segment", "", str(id))
+        )
+        transcription_segment_dao.insert(
+            TranscriptionSegment(2000, 2300, "Yes.", "", str(id))
+        )
+        transcription_segment_dao.insert(
+            TranscriptionSegment(2300, 5000, "Third segment", "", str(id))
+        )
+
+        return transcription_dao.find_by_id(str(id))
+
+    def test_decrease_segment_start_keeps_previous_segment_valid(
+        self,
+        qtbot: QtBot,
+        transcription_with_short_segment,
+        transcription_service,
+        shortcuts,
+    ):
+        """Moving the start 0.5 s earlier would end "Yes." before it starts"""
+        transcription = transcription_with_short_segment
+        widget = TranscriptionViewerWidget(
+            transcription, transcription_service, shortcuts
+        )
+        qtbot.add_widget(widget)
+
+        # Select the segment after "Yes."
+        widget.currently_selected_segment = widget.table_widget.model().record(2)
+        widget.decrease_segment_start()
+
+        assert self.segment_times(transcription, transcription_service) == [
+            (0, 2000),
+            (2000, 2300),
+            (2300, 5000),
+        ]
+
+        widget.close()
+
+    def test_increase_segment_end_keeps_next_segment_valid(
+        self,
+        qtbot: QtBot,
+        transcription_with_short_segment,
+        transcription_service,
+        shortcuts,
+    ):
+        """Moving the end 0.5 s later would start "Yes." after it ends"""
+        transcription = transcription_with_short_segment
+        widget = TranscriptionViewerWidget(
+            transcription, transcription_service, shortcuts
+        )
+        qtbot.add_widget(widget)
+
+        # Select the segment before "Yes."
+        widget.currently_selected_segment = widget.table_widget.model().record(0)
+        widget.increase_segment_end()
+
+        assert self.segment_times(transcription, transcription_service) == [
+            (0, 2000),
+            (2000, 2300),
+            (2300, 5000),
+        ]
+
+        widget.close()
+
+    def test_close_closes_media_players(self, qtbot: QtBot, transcription, transcription_service, shortcuts):
+        """Closing the viewer releases its players, which get no close event of their own"""
+        widget = TranscriptionViewerWidget(
+            transcription, transcription_service, shortcuts
+        )
+        qtbot.add_widget(widget)
+        sd_player = MagicMock()
+        widget.audio_player._sd_player = sd_player
+        widget.video_player = MagicMock()
+
+        widget.close()
+
+        sd_player.close.assert_called_once()
+        widget.video_player.close.assert_called_once()
 
     def test_on_audio_playback_state_changed(self, qtbot: QtBot, transcription, transcription_service, shortcuts):
         """Test on_audio_playback_state_changed method"""
@@ -271,6 +452,30 @@ class TestTranscriptionViewerWidgetAdditional:
         # Should not crash with invalid input
         widget.on_speed_changed("invalid")
 
+        widget.close()
+
+    def test_speed_changes_decoded_audio_playback(
+        self, qtbot: QtBot, transcription, transcription_service, shortcuts
+    ):
+        with patch.object(AudioPlayer, "_start_audio_loader"):
+            widget = TranscriptionViewerWidget(transcription, transcription_service, shortcuts)
+        qtbot.add_widget(widget)
+        widget.set_speed(2.0)
+
+        samples = np.arange(16, dtype=np.int16).reshape(-1, 2)
+        with patch("buzz.sounddevice_player.is_audio_available", return_value=True):
+            player = AudioFilePlayer(transcription.file, samples=samples)
+        widget.audio_player._on_audio_loaded(player)
+        output = np.empty((2, 2), dtype=np.int16)
+
+        player._player._callback(output, len(output), None, None)
+        np.testing.assert_array_equal(output, samples[[0, 2]])
+
+        widget.speed_combo.setCurrentText("0.5x")
+        player._player._callback(output, len(output), None, None)
+        np.testing.assert_array_equal(output, [[8, 9], [9, 10]])
+
+        widget.set_speed(1.0)
         widget.close()
 
     def test_on_speed_changed_clamping(self, qtbot: QtBot, transcription, transcription_service, shortcuts):
@@ -379,6 +584,26 @@ class TestTranscriptionViewerWidgetAdditional:
 
         widget.close()
 
+    @pytest.mark.parametrize("field", ["text", "speaker", "translation"])
+    def test_search_hangul_in_table(
+        self, qtbot, transcription, transcription_service, shortcuts, field,
+    ):
+        widget = TranscriptionViewerWidget(transcription, transcription_service, shortcuts)
+        qtbot.add_widget(widget)
+        widget.view_mode = ViewMode.TIMESTAMPS
+        widget.has_translations = True
+        rows = widget.table_widget.segments()
+        rows[0].setValue(field, "한글")
+        rows[1].setValue(field, unicodedata.normalize("NFD", "한글"))
+
+        for query in ("한글", unicodedata.normalize("NFD", "한글")):
+            widget.search_text = query
+            widget.perform_search()
+            assert [result[1] for result in widget.search_results] == [0, 1]
+            widget.search_next()
+            assert widget.table_widget.currentIndex().row() == 1
+        widget.close()
+
     def test_search_in_text(self, qtbot: QtBot, transcription, transcription_service, shortcuts):
         """Test search_in_text method"""
         widget = TranscriptionViewerWidget(
@@ -395,6 +620,90 @@ class TestTranscriptionViewerWidgetAdditional:
         # Should find matches
         assert len(widget.search_results) >= 0
 
+        widget.close()
+
+    @pytest.mark.parametrize(
+        "mode, text, query, matches",
+        [
+            (ViewMode.TEXT, "𠮷野 Banana\nBANANA", "ana", ["ana", "ana", "ANA", "ANA"]),
+            (ViewMode.TRANSLATION, "𠮷野 and 𠮷野", "𠮷野", ["𠮷野", "𠮷野"]),
+            (ViewMode.TEXT, "İstanbul to London", "london", ["London"]),
+            (ViewMode.TEXT, unicodedata.normalize("NFD", "가각") + " 가가", "가가", ["가가"]),
+            (ViewMode.TEXT, "🎵 Mūzika 🎵\nĀBOLS un ābols", "ābols", ["ĀBOLS", "ābols"]),
+        ],
+    )
+    def test_search_in_text_selects_unicode_matches(
+        self, qtbot: QtBot, transcription, transcription_service, shortcuts,
+        mode, text, query, matches,
+    ):
+        widget = TranscriptionViewerWidget(
+            transcription, transcription_service, shortcuts
+        )
+        qtbot.add_widget(widget)
+        widget.view_mode = mode
+        widget.text_display_box.setPlainText(text)
+        widget.search_text = query
+        widget.perform_search()
+
+        assert len(widget.search_results) == len(matches)
+        for expected in matches:
+            assert widget.text_display_box.textCursor().selectedText() == expected
+            widget.search_next()
+
+        widget.close()
+
+    @pytest.mark.parametrize("mode", [ViewMode.TEXT, ViewMode.TRANSLATION])
+    def test_search_selects_original_hangul(
+        self, qtbot, transcription, transcription_service, shortcuts, mode,
+    ):
+        widget = TranscriptionViewerWidget(transcription, transcription_service, shortcuts)
+        qtbot.add_widget(widget)
+        widget.view_mode = mode
+        composed = "한글."
+        decomposed = unicodedata.normalize("NFD", composed)
+        text = f"🎵 {decomposed} 한글! {composed}"
+        widget.text_display_box.setPlainText(text)
+
+        for query in (composed, decomposed):
+            widget.search_text = query
+            widget.perform_search()
+            assert widget.search_results == [("text", 3, 10), ("text", 15, 18)]
+            assert widget.text_display_box.textCursor().selectedText() == decomposed
+            widget.search_next()
+            assert widget.text_display_box.textCursor().selectedText() == composed
+            widget.search_previous()
+            assert widget.text_display_box.textCursor().selectedText() == decomposed
+            assert widget.text_display_box.toPlainText() == text
+        widget.close()
+
+    @pytest.mark.parametrize(
+        "word,query",
+        [
+            ("ābols", "ābols"),        # Latvian
+            ("ĀBOLS", "ābols"),        # Latvian, different case
+            ("Việt Nam", "việt nam"),  # Vietnamese, two marks on one letter
+            ("がっこう", "がっこう"),    # Japanese kana with dakuten
+        ],
+    )
+    def test_search_selects_original_decomposed_text(
+        self, qtbot, transcription, transcription_service, shortcuts, word, query,
+    ):
+        widget = TranscriptionViewerWidget(transcription, transcription_service, shortcuts)
+        qtbot.add_widget(widget)
+        widget.view_mode = ViewMode.TEXT
+        composed = unicodedata.normalize("NFC", word)
+        decomposed = unicodedata.normalize("NFD", word)
+        text = f"🎵 {decomposed} un {composed}"
+        widget.text_display_box.setPlainText(text)
+
+        for form in ("NFC", "NFD"):
+            widget.search_text = unicodedata.normalize(form, query)
+            widget.perform_search()
+            assert len(widget.search_results) == 2
+            assert widget.text_display_box.textCursor().selectedText() == decomposed
+            widget.search_next()
+            assert widget.text_display_box.textCursor().selectedText() == composed
+            assert widget.text_display_box.toPlainText() == text
         widget.close()
 
     def test_update_search_ui_with_results(self, qtbot: QtBot, transcription, transcription_service, shortcuts):
@@ -471,11 +780,9 @@ class TestTranscriptionViewerWidgetAdditional:
         widget.view_mode = ViewMode.TEXT
         widget.reset_view()
 
-        widget.search_text = "test"
-        widget.highlight_text_match(0)
-
-        # Should not crash
-        assert hasattr(widget, 'highlight_text_match')
+        widget.text_display_box.setPlainText("test text")
+        widget.highlight_text_match(0, 4)
+        assert widget.text_display_box.textCursor().selectedText() == "test"
 
         widget.close()
 
@@ -778,7 +1085,7 @@ class TestTranscriptionViewerWidgetAdditional:
 
         widget.close()
 
-    @patch('buzz.translator.OpenAI')
+    @patch('openai.OpenAI')
     def test_run_translation(self, mock_openai, qtbot: QtBot, transcription, transcription_service, shortcuts):
         """Test run_translation method"""
         mock_openai.return_value.chat.completions.create.return_value = MagicMock(
@@ -881,28 +1188,6 @@ class TestTranscriptionViewerWidgetAdditional:
 
         widget.close()
 
-    def test_on_transcript_segment_clicked(self, qtbot: QtBot, transcription, transcription_service, shortcuts):
-        """Test on_transcript_segment_clicked method"""
-        widget = TranscriptionViewerWidget(
-            transcription, transcription_service, shortcuts
-        )
-        qtbot.add_widget(widget)
-
-        # Without current media player - should return early
-        widget.current_media_player = None
-        segment = widget.table_widget.model().record(0)
-        segment_mock = MagicMock()
-        segment_mock.start_time = 100
-        widget.on_transcript_segment_clicked(segment_mock)
-
-        # With current media player
-        widget.current_media_player = widget.audio_player
-        widget.on_transcript_segment_clicked(segment_mock)
-
-        assert hasattr(widget, 'on_transcript_segment_clicked')
-
-        widget.close()
-
     def test_hide_loop_controls(self, qtbot: QtBot, transcription, transcription_service, shortcuts):
         """Test hide_loop_controls method"""
         widget = TranscriptionViewerWidget(
@@ -943,16 +1228,14 @@ class TestTranscriptionViewerWidgetAdditional:
         )
         qtbot.add_widget(widget)
 
-        # Mock media player in playing state
-        with patch.object(
-            widget.current_media_player.media_player,
-            'playbackState',
-            return_value=QMediaPlayer.PlaybackState.PlayingState
-        ):
-            # Should call pause
-            with patch.object(widget.current_media_player.media_player, 'pause') as mock_pause:
-                widget.toggle_audio_playback()
-                mock_pause.assert_called_once()
+        # The player's own state counts, not its QMediaPlayer's, which is
+        # paused while the audio plays through sounddevice
+        with patch.object(widget.current_media_player, 'is_playing', return_value=True), \
+                patch.object(widget.current_media_player.media_player, 'playbackState',
+                             return_value=QMediaPlayer.PlaybackState.PausedState), \
+                patch.object(widget.current_media_player, 'pause') as mock_pause:
+            widget.toggle_audio_playback()
+            mock_pause.assert_called_once()
 
         widget.close()
 
@@ -992,6 +1275,8 @@ class TestTranscriptionViewerWidgetAdditional:
             assert widget.is_video is True
             assert widget.video_player is not None
             assert widget.current_media_player == widget.video_player
+            # Only the video player decodes the audio
+            assert widget.audio_player._audio_loader is None
 
             widget.close()
 
@@ -1268,10 +1553,42 @@ class TestTranscriptionViewerWidgetAdditional:
         with patch(
             'buzz.widgets.transcription_viewer.transcription_viewer_widget.SpeakerIdentificationWidget'
         ) as mock_dialog:
+            mock_dialog.get_active_running_instance.return_value = None
             widget.on_speaker_identification_button_clicked()
 
             mock_dialog.assert_called_once()
             widget.speaker_identification_dialog.show.assert_called_once()
+
+        widget.close()
+
+    def test_on_speaker_identification_button_clicked_activates_running_dialog(
+        self, qtbot: QtBot, transcription, transcription_service, shortcuts
+    ):
+        """When identification runs in another window, that window is activated instead."""
+        import platform as _platform
+        if _platform.system() == "Darwin" and _platform.machine() == "x86_64":
+            pytest.skip("Speaker identification unavailable on Intel Mac")
+
+        widget = TranscriptionViewerWidget(
+            transcription, transcription_service, shortcuts,
+            transcriptions_updated_signal=MagicMock(),
+        )
+        qtbot.add_widget(widget)
+
+        running_dialog = MagicMock()
+        running_dialog.isMinimized.return_value = False
+        with patch(
+            'buzz.widgets.transcription_viewer.transcription_viewer_widget.SpeakerIdentificationWidget'
+        ) as mock_dialog, patch(
+            'buzz.widgets.transcription_viewer.transcription_viewer_widget.QApplication.beep'
+        ):
+            mock_dialog.get_active_running_instance.return_value = running_dialog
+            widget.on_speaker_identification_button_clicked()
+
+            mock_dialog.assert_not_called()
+            running_dialog.show.assert_called_once()
+            running_dialog.raise_.assert_called_once()
+            running_dialog.activateWindow.assert_called_once()
 
         widget.close()
 
@@ -1319,3 +1636,132 @@ class TestTranscriptionViewerWidgetAdditional:
 
         widget.transcription_resizer_dialog.close.assert_called_once()
         widget.speaker_identification_dialog.close.assert_called_once()
+
+
+class MainWindowSignals(QObject):
+    # MainWindow passes its transcriptions_updated signal to every viewer it opens
+    transcriptions_updated = pyqtSignal(uuid.UUID)
+
+
+class TestTranscriptionViewersSharingUpdatedSignal:
+    """Saving in a viewer's dialog closes that viewer, but not the others"""
+
+    IDENTIFICATION_RESULT = [
+        {"speaker": "Speaker 0", "start_time": 40, "end_time": 500, "text": "First"},
+        {"speaker": "Speaker 1", "start_time": 500, "end_time": 1000, "text": "Second"},
+    ]
+
+    @pytest.fixture()
+    def open_viewer(
+        self,
+        qtbot: QtBot,
+        transcription_dao,
+        transcription_segment_dao,
+        transcription_service,
+        shortcuts,
+    ):
+        """Opens viewers sharing one transcriptions_updated signal, as in MainWindow"""
+        main_window = MainWindowSignals()
+        viewers = []
+
+        def open_viewer() -> TranscriptionViewerWidget:
+            id = uuid.uuid4()
+            transcription_dao.insert(
+                Transcription(
+                    id=str(id),
+                    status="completed",
+                    file=test_audio_path,
+                    task=Task.TRANSCRIBE.value,
+                    model_type=ModelType.WHISPER.value,
+                    whisper_model_size=WhisperModelSize.TINY.value,
+                )
+            )
+            transcription_segment_dao.insert(
+                TranscriptionSegment(40, 500, "First", "", str(id))
+            )
+            transcription_segment_dao.insert(
+                TranscriptionSegment(500, 1000, "Second", "", str(id))
+            )
+            viewer = TranscriptionViewerWidget(
+                transcription_dao.find_by_id(str(id)),
+                transcription_service,
+                shortcuts,
+                transcriptions_updated_signal=main_window.transcriptions_updated,
+            )
+            qtbot.add_widget(viewer)
+            viewer.show()
+            viewers.append(viewer)
+            return viewer
+
+        yield open_viewer
+
+        for viewer in viewers:
+            if viewer.speaker_identification_dialog is not None:
+                viewer.speaker_identification_dialog.close()
+            if viewer.transcription_resizer_dialog is not None:
+                viewer.transcription_resizer_dialog.close()
+            viewer.close()
+
+    def identify_speakers(self, viewer: TranscriptionViewerWidget):
+        """Opens Identify Speakers and finishes Step 1"""
+        viewer.on_speaker_identification_button_clicked()
+        dialog = viewer.speaker_identification_dialog
+        dialog.on_identification_finished(list(self.IDENTIFICATION_RESULT))
+        return dialog
+
+    @staticmethod
+    def extend_endings(viewer: TranscriptionViewerWidget):
+        viewer.on_resize_button_clicked()
+        viewer.transcription_resizer_dialog.on_extend_button_clicked()
+
+    @requires_speaker_identification
+    def test_saving_speakers_keeps_other_identifications_open(self, open_viewer):
+        viewer_a, viewer_b, viewer_c = open_viewer(), open_viewer(), open_viewer()
+        speakers_a, speakers_b, speakers_c = [
+            self.identify_speakers(viewer) for viewer in (viewer_a, viewer_b, viewer_c)
+        ]
+
+        speakers_a.on_save_button_clicked()
+
+        assert not speakers_a.isVisible()
+        assert not viewer_a.isVisible()
+        for viewer, speakers in ((viewer_b, speakers_b), (viewer_c, speakers_c)):
+            assert speakers.isVisible()
+            assert speakers.identification_result == self.IDENTIFICATION_RESULT
+            assert viewer.isVisible()
+
+    @requires_speaker_identification
+    def test_running_identification_survives_resize_in_other_viewer(self, open_viewer):
+        viewer_a, viewer_b = open_viewer(), open_viewer()
+        viewer_a.on_speaker_identification_button_clicked()
+        speakers_a = viewer_a.speaker_identification_dialog
+
+        # Start Step 1 on a mock thread, so that no model runs
+        thread_a = MagicMock(spec=QThread)
+        with patch(
+            "buzz.widgets.transcription_viewer.speaker_identification_widget.QThread",
+            return_value=thread_a,
+        ), patch(
+            "buzz.widgets.transcription_viewer.speaker_identification_widget.IdentificationWorker.moveToThread"
+        ):
+            speakers_a.on_identify_button_clicked()
+        worker_a = speakers_a.worker
+        thread_a.start.assert_called_once()
+
+        self.extend_endings(viewer_b)
+
+        assert not worker_a._is_cancelled
+        thread_a.quit.assert_not_called()
+        assert speakers_a.isVisible()
+        assert viewer_a.isVisible()
+        assert not viewer_b.isVisible()
+
+    def test_viewer_that_closed_resizer_stays_open_on_other_saves(self, open_viewer):
+        viewer_a, viewer_b = open_viewer(), open_viewer()
+        viewer_a.on_resize_button_clicked()
+        viewer_a.transcription_resizer_dialog.close()
+
+        self.extend_endings(viewer_b)
+
+        assert viewer_a.isVisible()
+        assert not viewer_b.isVisible()

@@ -5,11 +5,13 @@ import locale
 import platform
 import threading
 import darkdetect
+import humanize
+import psutil
 
 from posthog import Posthog
 
-from PyQt6.QtCore import Qt, QEvent
-from PyQt6.QtGui import QFont
+from PyQt6.QtCore import Qt, QEvent, QObject
+from PyQt6.QtGui import QFont, QKeySequence
 from PyQt6.QtWidgets import QApplication, QStyleFactory
 
 from buzz.__version__ import VERSION
@@ -82,11 +84,36 @@ def _build_main_window(database) -> MainWindow:
     return window
 
 
+class CloseWindowShortcutFilter(QObject):
+    """Closes the active window on the platform's standard close shortcut.
+
+    Qt does not wire up Cmd+W (Ctrl+W on other platforms) by default, so
+    windows without a menu bar would otherwise ignore it.
+    """
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.KeyPress and event.matches(
+            QKeySequence.StandardKey.Close
+        ):
+            window = QApplication.activeWindow()
+            if window is not None:
+                window.close()
+                return True
+
+        # As QObject.eventFilter() does. Not passing `obj` back to Qt, as the
+        # filter sees the events of objects being destroyed too, which PyQt
+        # raises on as deleted.
+        return False
+
+
 class Application(QApplication):
     window: MainWindow
 
     def __init__(self, argv: list) -> None:
         super().__init__(argv)
+
+        self.close_window_shortcut_filter = CloseWindowShortcutFilter(self)
+        self.installEventFilter(self.close_window_shortcut_filter)
 
         self.setApplicationName(APP_NAME)
         self.setApplicationVersion(VERSION)
@@ -162,6 +189,12 @@ class Application(QApplication):
             f"version: {platform.version()}, "
         )
 
+        memory = psutil.virtual_memory()
+        logging.debug(f"CPU cores: {psutil.cpu_count(logical=False)} physical, "
+                      f"{psutil.cpu_count(logical=True)} logical, "
+                      f"RAM: {humanize.naturalsize(memory.available, binary=True)} available "
+                      f"of {humanize.naturalsize(memory.total, binary=True)}")
+
     def show_main_window(self):
         if not self.hide_main_window:
             self.window.show()
@@ -174,6 +207,10 @@ class Application(QApplication):
 
     def add_task(self, task: FileTranscriptionTask, quit_on_complete: bool = False):
         self.window.quit_on_complete = quit_on_complete
+        if quit_on_complete:
+            # Track every queued task so the app only quits once the whole
+            # batch is done.
+            self.window.pending_quit_task_uids.add(task.uid)
         self.window.add_task(task)
 
     def close_database(self):

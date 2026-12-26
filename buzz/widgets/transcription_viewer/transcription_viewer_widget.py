@@ -1,12 +1,14 @@
 import os
 import logging
 import platform
+import re
+from unicodedata import normalize
 from typing import Optional
 from uuid import UUID
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
+from PyQt6 import sip
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QEvent, QRegularExpression
 from PyQt6.QtGui import QColor, QFont, QPalette, QTextCharFormat, QTextCursor
-from PyQt6.QtMultimedia import QMediaPlayer
 from PyQt6.QtSql import QSqlRecord
 from PyQt6.QtWidgets import (
     QWidget,
@@ -23,7 +25,10 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
-    QSplitter
+    QSplitter,
+    QApplication,
+    QAbstractItemDelegate,
+    QAbstractItemView,
 )
 
 from buzz.locale import _
@@ -52,7 +57,7 @@ from buzz.widgets.icon import (
 from buzz.translator import Translator
 from buzz.widgets.text_display_box import TextDisplayBox
 from buzz.widgets.toolbar import ToolBar
-from buzz.transcriber.transcriber import TranscriptionOptions, Segment
+from buzz.transcriber.transcriber import TranscriptionOptions
 from buzz.widgets.transcriber.advanced_settings_dialog import AdvancedSettingsDialog
 from buzz.widgets.transcription_viewer.export_transcription_menu import (
     ExportTranscriptionMenu,
@@ -74,9 +79,36 @@ if not (platform.system() == "Darwin" and platform.machine() == "x86_64"):
     from buzz.widgets.transcription_viewer.speaker_identification_widget import SpeakerIdentificationWidget
 
 
+def _document_query(text: str) -> str | QRegularExpression:
+    """Match composed and decomposed characters in place.
+
+    Qt then returns offsets in the original document. Covers any character
+    with a canonical decomposition, e.g. Hangul 한, Latvian ā, Vietnamese ệ,
+    Japanese が, Cyrillic й, Arabic أ.
+    """
+    composed = normalize("NFC", text)
+    if all(normalize("NFD", char) == char for char in composed):
+        return text
+
+    parts = []
+    for char in composed:
+        decomposed = normalize("NFD", char)
+        if decomposed == char:
+            parts.append(re.escape(char))
+            continue
+        # An open Hangul syllable must not match the start of one with a final consonant.
+        suffix = "(?![\u11a8-\u11c2])" if "가" <= char <= "힣" and len(decomposed) == 2 else ""
+        parts.append(f"(?:{re.escape(char)}|{re.escape(decomposed)}){suffix}")
+    return QRegularExpression("".join(parts))
+
+
 class TranscriptionViewerWidget(QWidget):
     AUDIO_PLAYER_MAX_HEIGHT = 80
+    MINIMUM_WIDTH = 800
     resize_button_clicked = pyqtSignal()
+    # Emitted once when the viewer closes: the transcription id and whether
+    # the transcript was changed while the viewer was open
+    viewer_closed = pyqtSignal(UUID, bool)
     transcription: Transcription
     settings = Settings()
 
@@ -94,13 +126,17 @@ class TranscriptionViewerWidget(QWidget):
         self.transcription_service = transcription_service
         self.shortcuts = shortcuts
 
-        self.setMinimumWidth(800)
+        self.setMinimumWidth(self.MINIMUM_WIDTH)
         self.setMinimumHeight(500)
         self.setWindowTitle(file_path_as_title(transcription.file))
 
         self.transcription_resizer_dialog = None
         self.speaker_identification_dialog = None
+        self.speaker_identification_button = None
         self.transcriptions_updated_signal = transcriptions_updated_signal
+        # Whether the transcript was changed while this viewer was open
+        self.modified = False
+        self._viewer_closed_emitted = False
 
         self.translation_thread = None
         self.translator = None
@@ -125,6 +161,7 @@ class TranscriptionViewerWidget(QWidget):
         self._setup_media_players()
         self._setup_current_segment_frame()
         self._setup_toolbar()
+        self._setup_speaker_identification_monitoring()
         self._finalize_ui()
 
     def _init_search_debounce(self):
@@ -182,6 +219,9 @@ class TranscriptionViewerWidget(QWidget):
         self.table_widget.timestamp_being_edited.connect(
             self.on_timestamp_being_edited)
         self.table_widget.speakers_changed.connect(self.on_speakers_changed)
+        # Every edit in the table (text, timestamps, speakers, translations)
+        # is saved to the database as it is made
+        self.table_widget.model().dataChanged.connect(self._mark_modified)
 
     def _setup_speaker_filter(self):
         self.speaker_filter_frame = QFrame()
@@ -205,7 +245,10 @@ class TranscriptionViewerWidget(QWidget):
     def _setup_media_players(self):
         self.text_display_box = TextDisplayBox(self)
         self.is_video = is_video_file(self.transcription.file) if self.transcription.file else False
-        self.audio_player = AudioPlayer(file_path=self.transcription.file)
+        # A video plays in the video player, so this one need not decode the
+        # audio a second time
+        self.audio_player = AudioPlayer(
+            file_path=self.transcription.file, decode_audio=not self.is_video)
         self.video_player = None
 
         self.media_player_stack = QStackedWidget()
@@ -328,16 +371,16 @@ class TranscriptionViewerWidget(QWidget):
         toolbar.addWidget(resize_button)
 
         if not (platform.system() == "Darwin" and platform.machine() == "x86_64"):
-            speaker_identification_button = QToolButton()
-            speaker_identification_button.setText(_("Identify Speakers"))
-            speaker_identification_button.setObjectName("speaker_identification_button")
-            speaker_identification_button.setIcon(SpeakerIdentificationIcon(self))
-            speaker_identification_button.setToolButtonStyle(
+            self.speaker_identification_button = QToolButton()
+            self.speaker_identification_button.setText(_("Identify Speakers"))
+            self.speaker_identification_button.setObjectName("speaker_identification_button")
+            self.speaker_identification_button.setIcon(SpeakerIdentificationIcon(self))
+            self.speaker_identification_button.setToolButtonStyle(
                 Qt.ToolButtonStyle.ToolButtonTextBesideIcon
             )
-            speaker_identification_button.clicked.connect(
+            self.speaker_identification_button.clicked.connect(
                 self.on_speaker_identification_button_clicked)
-            toolbar.addWidget(speaker_identification_button)
+            toolbar.addWidget(self.speaker_identification_button)
 
         self.find_button = QToolButton()
         self.find_button.setText(_("Find"))
@@ -396,15 +439,6 @@ class TranscriptionViewerWidget(QWidget):
         if hasattr(self, 'media_splitter'):
             self.load_splitter_sizes()
 
-    def on_transcript_segment_clicked(self, segment):
-        if not self.current_media_player:
-            return
-
-        start_time_ms = int(segment.start_time)
-        self.current_media_player.set_position(start_time_ms)
-        if self.current_media_player.media_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
-            self.current_media_player.media_player.play()
-
     def restore_ui_state(self):
         """Restore UI state from settings"""
         # Restore playback controls visibility
@@ -437,7 +471,6 @@ class TranscriptionViewerWidget(QWidget):
         self.search_input.setMinimumWidth(300)  # Increased from 200 to 300
 
         # Add keyboard shortcuts for search navigation
-        from PyQt6.QtGui import QKeySequence
         self.search_input.installEventFilter(self)
 
         search_layout.addWidget(self.search_input)
@@ -598,12 +631,28 @@ class TranscriptionViewerWidget(QWidget):
         else:
             self.show_loop_controls()
 
+    def _decoded_samples(self):
+        """The audio the media player decoded, or None if it has not (yet)."""
+        if self.current_media_player is None or sip.isdeleted(self.current_media_player):
+            return None
+        return self.current_media_player.decoded_samples()
+
+    def _decoding_audio(self):
+        """The media player's loader while it decodes the audio, or None."""
+        if self.current_media_player is None or sip.isdeleted(self.current_media_player):
+            return None
+        return self.current_media_player.audio_loader()
+
     def toggle_audio_playback(self):
         """Toggle audio playback (play/pause)"""
-        if self.current_media_player and self.current_media_player.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-            self.current_media_player.media_player.pause()
+        # Asks the player rather than its QMediaPlayer, which is paused while
+        # the audio plays through sounddevice
+        if self.current_media_player is None:
+            return
+        if self.current_media_player.is_playing():
+            self.current_media_player.pause()
         else:
-            self.current_media_player.media_player.play()
+            self.current_media_player.play()
 
     def replay_current_segment(self):
         """Rewind current segment to its start and play if not already playing"""
@@ -618,8 +667,8 @@ class TranscriptionViewerWidget(QWidget):
             self.current_media_player.set_position(start_time)
 
         # If audio is not playing, start playing
-        if self.audio_player.media_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
-            self.audio_player.media_player.play()
+        if self.current_media_player and not self.current_media_player.is_playing():
+            self.current_media_player.play()
 
     def decrease_segment_start(self):
         """Decrease the start time of the current segment by 0.5 seconds"""
@@ -666,10 +715,8 @@ class TranscriptionViewerWidget(QWidget):
         # Calculate new value based on CURRENT database value
         if field == "start_time":
             current_value = current_start_time
-            other_value = current_end_time
         else:
             current_value = current_end_time
-            other_value = current_start_time
 
         new_value = current_value + delta_ms
 
@@ -682,8 +729,13 @@ class TranscriptionViewerWidget(QWidget):
 
             # Check overlap with previous segment
             if current_row > 0:
-                prev_end = self.table_widget.model().record(current_row - 1).value("end_time")
+                prev_segment = self.table_widget.model().record(current_row - 1)
+                prev_end = prev_segment.value("end_time")
                 if new_value < prev_end:
+                    # Ensure previous segment still ends after it starts
+                    if new_value <= prev_segment.value("start_time"):
+                        return
+
                     # Update previous segment's end time
                     self.table_widget.model().setData(
                         self.table_widget.model().index(current_row - 1, end_col),
@@ -696,9 +748,13 @@ class TranscriptionViewerWidget(QWidget):
 
             # Check overlap with next segment
             if current_row < len(segments) - 1:
-                next_start = self.table_widget.model().record(
-                    current_row + 1).value("start_time")
+                next_segment = self.table_widget.model().record(current_row + 1)
+                next_start = next_segment.value("start_time")
                 if new_value > next_start:
+                    # Ensure next segment still starts before it ends
+                    if new_value >= next_segment.value("end_time"):
+                        return
+
                     # Update next segment's start time
                     self.table_widget.model().setData(
                         self.table_widget.model().index(current_row + 1, start_col),
@@ -734,20 +790,8 @@ class TranscriptionViewerWidget(QWidget):
                 self.show_loop_controls()
 
     def initialize_speed_control(self):
-        """Initialize the speed control with current value from audio player"""
-        try:
-            # Get current speed from audio player
-            if self.current_media_player:
-                current_speed = self.current_media_player.media_player.playbackRate()
-                # Ensure it's within valid range
-                current_speed = max(0.1, min(5.0, current_speed))
-                # Set the combo box text
-                speed_text = f"{current_speed:.2f}x"
-                self.speed_combo.setCurrentText(speed_text)
-        except Exception as e:
-            logging.warning(f"Could not initialize speed control: {e}")
-            # Default to 1.0x
-            self.speed_combo.setCurrentText("1.0x")
+        rate = self.settings.value(self.settings.Key.AUDIO_PLAYBACK_RATE, 1.0, float)
+        self.set_speed(rate)
 
     def on_speed_changed(self, speed_text: str):
         """Handle speed change from the combo box"""
@@ -770,8 +814,7 @@ class TranscriptionViewerWidget(QWidget):
 
             # Set the playback rate on the audio player
             if self.current_media_player:
-                self.current_media_player.media_player.setPlaybackRate(
-                    speed_value)
+                self.current_media_player.set_playback_rate(speed_value)
             # Save the new rate to settings
             self.settings.set_value(
                 self.settings.Key.AUDIO_PLAYBACK_RATE, speed_value)
@@ -804,18 +847,8 @@ class TranscriptionViewerWidget(QWidget):
 
     def set_speed(self, speed: float):
         """Set the playback speed programmatically"""
-        # Clamp the speed value to valid range
         speed = max(0.1, min(5.0, speed))
-
-        # Update the combo box
-        speed_text = f"{speed:.2f}x"
-        self.speed_combo.setCurrentText(speed_text)
-
-        # Set the playback rate on the audio player
-        self.audio_player.media_player.setPlaybackRate(speed)
-
-        # Save the new rate to settings
-        self.settings.set_value(self.settings.Key.AUDIO_PLAYBACK_RATE, speed)
+        self.on_speed_changed(f"{speed:.2f}x")
 
     def on_search_text_changed(self, text: str):
         """Handle search text changes"""
@@ -845,7 +878,7 @@ class TranscriptionViewerWidget(QWidget):
     def search_in_table(self):
         """Search in the table view (segments)"""
         segments = self.table_widget.segments()
-        search_text_lower = self.search_text.lower()
+        search_text_lower = normalize("NFC", self.search_text).lower()
 
         # Limit search results to avoid performance issues with very long segments
         max_results = 100
@@ -854,8 +887,8 @@ class TranscriptionViewerWidget(QWidget):
             if len(self.search_results) >= max_results:
                 break
 
-            text = segment.value("text").lower()
-            speaker = (segment.value("speaker") or "").lower()
+            text = normalize("NFC", segment.value("text")).lower()
+            speaker = normalize("NFC", segment.value("speaker") or "").lower()
             if search_text_lower in text or search_text_lower in speaker:
                 self.search_results.append(("table", i, segment))
 
@@ -865,29 +898,28 @@ class TranscriptionViewerWidget(QWidget):
                 if len(self.search_results) >= max_results:
                     break
 
-                translation = segment.value("translation").lower()
+                translation = normalize("NFC", segment.value("translation")).lower()
                 if search_text_lower in translation:
                     self.search_results.append(("table", i, segment))
 
     def search_in_text(self):
         """Search in the text display box"""
-        text = self.text_display_box.toPlainText()
-        search_text_lower = self.search_text.lower()
-        text_lower = text.lower()
+        document = self.text_display_box.document()
+        query = _document_query(self.search_text)
 
         # Limit search results to avoid performance issues with very long text
         max_results = 100
 
         start = 0
-        result_count = 0
-        while True:
-            pos = text_lower.find(search_text_lower, start)
-            if pos == -1 or result_count >= max_results:
+        while len(self.search_results) < max_results:
+            match = document.find(query, start)
+            if match.isNull():
                 break
+            # Keep Qt's UTF-16 offsets for both ends of the selection.
             self.search_results.append(
-                ("text", pos, pos + len(self.search_text)))
-            start = pos + 1
-            result_count += 1
+                ("text", match.selectionStart(), match.selectionEnd())
+            )
+            start = match.selectionStart() + 1  # Include overlapping matches.
 
     def update_search_ui(self):
         """Update the search UI elements"""
@@ -911,14 +943,14 @@ class TranscriptionViewerWidget(QWidget):
         if not self.search_results:
             return
 
-        match_type, match_data, _ = self.search_results[self.current_search_index]
+        match_type, match_data, match_end = self.search_results[self.current_search_index]
 
         if match_type == "table":
             # Highlight in table
             self.highlight_table_match(match_data)
         else:  # text
             # Highlight in text display
-            self.highlight_text_match(match_data)
+            self.highlight_text_match(match_data, match_end)
 
     def highlight_table_match(self, row_index: int):
         """Highlight a match in the table view"""
@@ -928,12 +960,11 @@ class TranscriptionViewerWidget(QWidget):
         self.table_widget.scrollTo(
             self.table_widget.model().index(row_index, 0))
 
-    def highlight_text_match(self, start_pos: int):
+    def highlight_text_match(self, start_pos: int, end_pos: int):
         """Highlight a match in the text display"""
         cursor = QTextCursor(self.text_display_box.document())
         cursor.setPosition(start_pos)
-        cursor.setPosition(start_pos + len(self.search_text),
-                           QTextCursor.MoveMode.KeepAnchor)
+        cursor.setPosition(end_pos, QTextCursor.MoveMode.KeepAnchor)
         # Set the cursor to highlight the text
         self.text_display_box.setTextCursor(cursor)
 
@@ -1567,24 +1598,84 @@ class TranscriptionViewerWidget(QWidget):
             transcriptions_updated_signal=self.transcriptions_updated_signal,
         )
 
-        self.transcriptions_updated_signal.connect(self.close)
+        # Not transcriptions_updated_signal, which all open viewers share, or
+        # saving in another viewer would close this one too
+        self.transcription_resizer_dialog.transcriptions_updated.connect(
+            self._on_dialog_saved
+        )
 
         self.transcription_resizer_dialog.show()
+
+    def _activate_existing_dialog(self, dialog: QWidget):
+        """Restore minimized window, bring to foreground, activate, and beep."""
+        QApplication.beep()
+        if dialog.isMinimized():
+            dialog.setWindowState(dialog.windowState() & ~Qt.WindowState.WindowMinimized | Qt.WindowState.WindowActive)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def on_speaker_identification_button_clicked(self):
         # Underlying libs do not support intel Macs
         if not (platform.system() == "Darwin" and platform.machine() == "x86_64"):
+            running_instance = SpeakerIdentificationWidget.get_active_running_instance()
+            if (
+                running_instance is not None
+                and running_instance is not self.speaker_identification_dialog
+            ):
+                self._activate_existing_dialog(running_instance)
+                return
+
+            if (
+                self.speaker_identification_dialog is not None
+                and not sip.isdeleted(self.speaker_identification_dialog)
+                and self.speaker_identification_dialog.isVisible()
+            ):
+                self._activate_existing_dialog(self.speaker_identification_dialog)
+                return
+
             self.speaker_identification_dialog = SpeakerIdentificationWidget(
                 transcription=self.transcription,
                 transcription_service=self.transcription_service,
                 transcriptions_updated_signal=self.transcriptions_updated_signal,
+                decoded_samples=self._decoded_samples,
+                decoding_audio=self._decoding_audio,
             )
 
-            self.transcriptions_updated_signal.connect(self.close)
+            self.speaker_identification_dialog.identification_started.connect(
+                self._update_speaker_identification_button_state
+            )
+            self.speaker_identification_dialog.identification_finished_signal.connect(
+                self._update_speaker_identification_button_state
+            )
+
+            self.speaker_identification_dialog.transcriptions_updated.connect(
+                self._on_dialog_saved
+            )
 
             self.speaker_identification_dialog.show()
+            self._update_speaker_identification_button_state()
 
         pass
+
+    def _setup_speaker_identification_monitoring(self):
+        self._update_speaker_identification_button_state()
+
+    def _update_speaker_identification_button_state(self):
+        if self.speaker_identification_button is None:
+            return
+        running_instance = SpeakerIdentificationWidget.get_active_running_instance()
+        is_another_running = (
+            running_instance is not None
+            and running_instance is not self.speaker_identification_dialog
+        )
+        self.speaker_identification_button.setEnabled(not is_another_running)
+        if is_another_running:
+            self.speaker_identification_button.setToolTip(
+                _("Speaker identification is already in progress in another window")
+            )
+        else:
+            self.speaker_identification_button.setToolTip("")
 
     def on_loop_toggle_changed(self, enabled: bool):
         """Handle loop toggle state change"""
@@ -1613,8 +1704,7 @@ class TranscriptionViewerWidget(QWidget):
 
                             # If audio is currently playing and outside the range, jump to the start
                             current_pos = self.current_media_player.position_ms
-                            playback_state = self.current_media_player.media_player.playbackState()
-                            if (playback_state == QMediaPlayer.PlaybackState.PlayingState and
+                            if (self.current_media_player.is_playing() and
                                     (current_pos < start_time_ms or current_pos > end_time_ms)):
                                 self.current_media_player.set_position(
                                     start_time_ms)
@@ -1704,8 +1794,20 @@ class TranscriptionViewerWidget(QWidget):
                         self.table_widget.highlight_and_scroll_to_row(i)
                         break
 
-        except Exception as e:
+        except Exception:
             pass  # Silently handle any errors
+
+    def event(self, event):
+        result = super().event(event)
+        # An explicit minimum width overrides the layout's own minimum, so keep
+        # it in sync to avoid cropping controls (e.g. the playback controls
+        # row, whose width depends on the UI language) when the window is
+        # narrowed. Layout requests follow rows being shown or hidden.
+        if event.type() == QEvent.Type.LayoutRequest and self.layout() is not None:
+            minimum_width = max(self.MINIMUM_WIDTH, self.layout().minimumSize().width())
+            if minimum_width != self.minimumWidth():
+                self.setMinimumWidth(minimum_width)
+        return result
 
     def resizeEvent(self, event):
         """Save geometry when widget is resized"""
@@ -1713,8 +1815,33 @@ class TranscriptionViewerWidget(QWidget):
         self.save_splitter_sizes()
         super().resizeEvent(event)
 
+    def _mark_modified(self, *_args) -> None:
+        self.modified = True
+
+    def _on_dialog_saved(self, transcription_id: UUID) -> None:
+        """The resize or speaker identification tool saved its result."""
+        # Saved over this transcript rather than as a new one
+        if transcription_id == self.transcription.id_as_uuid:
+            self.modified = True
+        self.close()
+
+    def _commit_open_editor(self) -> None:
+        """Save a cell that is still being edited, so the edit is not lost."""
+        if self.table_widget.state() != QAbstractItemView.State.EditingState:
+            return
+        # Cell editors are created on the table's viewport
+        for editor in self.table_widget.viewport().findChildren(
+            QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly
+        ):
+            self.table_widget.commitData(editor)
+            self.table_widget.closeEditor(
+                editor, QAbstractItemDelegate.EndEditHint.NoHint
+            )
+
     def closeEvent(self, event):
         """Save geometry when widget is closed"""
+        self._commit_open_editor()
+
         self.save_geometry()
 
         # save splitter sizes before closing
@@ -1722,9 +1849,12 @@ class TranscriptionViewerWidget(QWidget):
 
         self.hide()
 
-        # Stop media playback when closing
-        if self.current_media_player:
-            self.current_media_player.stop()
+        # Closed rather than only stopped, as Qt sends no close event to child
+        # widgets: their closeEvent() releases the decoders and audio streams,
+        # which would otherwise outlive the window
+        self.audio_player.close()
+        if self.video_player:
+            self.video_player.close()
 
         if self.transcription_resizer_dialog:
             self.transcription_resizer_dialog.close()
@@ -1748,6 +1878,11 @@ class TranscriptionViewerWidget(QWidget):
                 # Give it a brief moment to terminate
                 if not self.translation_thread.wait(1_000):
                     logging.error("Translation thread could not be terminated")
+
+        # Once, a viewer closed on quit may have been closed already
+        if not self._viewer_closed_emitted:
+            self._viewer_closed_emitted = True
+            self.viewer_closed.emit(self.transcription.id_as_uuid, self.modified)
 
         super().closeEvent(event)
 
@@ -1805,7 +1940,15 @@ class TranscriptionViewerWidget(QWidget):
 
         # Apply sizes
         if sizes:
-            self.media_splitter.setSizes([int(s) for s in sizes])
+            sizes = [int(s) for s in sizes]
+            # setSizes() does not respect the player's maximum height, so a
+            # stale saved size would leave empty space below the audio player
+            # and squeeze the transcript table. Give the excess to the table.
+            if not self.is_video and len(sizes) == 2:
+                table_size, player_size = sizes
+                capped_player_size = min(player_size, self.AUDIO_PLAYER_MAX_HEIGHT)
+                sizes = [table_size + player_size - capped_player_size, capped_player_size]
+            self.media_splitter.setSizes(sizes)
 
     def on_splitter_moved(self, pos: int, index: int):
         """Called when user moves the splitter"""

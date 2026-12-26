@@ -2,16 +2,10 @@ import subprocess
 import numpy as np
 import sys
 import os
-import logging
 
 from buzz.assets import APP_BASE_DIR
 
 SAMPLE_RATE = 16000
-
-N_FFT = 400
-HOP_LENGTH = 160
-CHUNK_LENGTH = 30
-N_SAMPLES = CHUNK_LENGTH * SAMPLE_RATE  # 480000 samples in a 30-second chunk
 
 app_env = os.environ.copy()
 app_env['PATH'] = os.pathsep.join([os.path.join(APP_BASE_DIR, "_internal")] + [app_env['PATH']])
@@ -45,7 +39,7 @@ def load_audio(file: str, sr: int = SAMPLE_RATE):
         "-ac", "1",
         "-acodec", "pcm_s16le",
         "-ar", str(sr),
-        "-loglevel", "panic",
+        "-loglevel", "error",
         "-"
     ]
     # fmt: on
@@ -63,8 +57,10 @@ def load_audio(file: str, sr: int = SAMPLE_RATE):
     else:
         result = subprocess.run(cmd, capture_output=True)
 
-    if result.returncode != 0 and len(result.stderr):
-        error_text = result.stderr.decode("utf-8", errors="replace")
-        raise RuntimeError(f"FFMPEG Failed to load audio: {error_text}")
+    if result.returncode != 0:
+        error_text = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"FFMPEG Failed to load audio: {error_text or result.returncode}"
+        )
 
     return np.frombuffer(result.stdout, np.int16).flatten().astype(np.float32) / 32768.0

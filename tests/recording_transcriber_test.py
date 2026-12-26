@@ -1,3 +1,4 @@
+import os
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -311,13 +312,10 @@ class TestStartPortAudioError:
         errors = []
         t.error.connect(lambda e: errors.append(e))
 
-        with patch("buzz.transcriber.recording_transcriber.whisper") as mock_whisper, \
-             patch("buzz.transcriber.recording_transcriber.torch") as mock_torch:
-            mock_torch.cuda.is_available.return_value = False
-            mock_whisper.load_model.return_value = MagicMock()
-
-            with patch.object(t, "audio_source") as audio_source:
-                audio_source.start.side_effect = AudioSourceError("open failed")
+        with patch("whisper.load_model", return_value=MagicMock()), \
+             patch("torch.cuda.is_available", return_value=False):
+            with patch.object(t.audio_source, "_sounddevice") as mock_sd:
+                mock_sd.InputStream.side_effect = PortAudioError()
                 t.start()
 
         assert len(errors) == 1
@@ -369,10 +367,8 @@ class TestModelBackends:
                 seg2.text = "world"
                 return [seg1, seg2], MagicMock()
 
-        with patch("buzz.transcriber.recording_transcriber.torch") as mock_torch, \
-             patch("buzz.transcriber.recording_transcriber.faster_whisper") as mock_fw:
-            mock_torch.cuda.is_available.return_value = False
-            mock_fw.WhisperModel = FakeWhisperModel
+        with patch("torch.cuda.is_available", return_value=False), \
+             patch("faster_whisper.WhisperModel", FakeWhisperModel):
 
             received = _drive_one_cycle(t, samples)
 
@@ -386,9 +382,7 @@ class TestModelBackends:
         transcript.model_extra = {}
         transcript.text = "api text"
 
-        with patch("buzz.transcriber.recording_transcriber.torch") as mock_torch, \
-             patch("buzz.transcriber.recording_transcriber.OpenAI") as MockOpenAI:
-            mock_torch.cuda.is_available.return_value = False
+        with patch("openai.OpenAI") as MockOpenAI:
             client = MockOpenAI.return_value
             client.audio.transcriptions.create.return_value = transcript
 
@@ -409,12 +403,11 @@ class TestModelBackends:
             def transcribe(self, audio, language, task):
                 return {"text": "hf text"}
 
-        with patch("buzz.transcriber.recording_transcriber.torch") as mock_torch, \
+        with patch("torch.cuda.is_available", return_value=False), \
              patch(
-                 "buzz.transcriber.recording_transcriber.TransformersTranscriber",
+                 "buzz.transformers_whisper.TransformersTranscriber",
                  FakeTransformers,
              ):
-            mock_torch.cuda.is_available.return_value = False
             received = _drive_one_cycle(t, samples)
 
         assert received == ["hf text"]
@@ -429,7 +422,7 @@ class TestEffectivePrompt:
                 self.transcribe = MagicMock(return_value={"text": "text"})
 
         model = FakeWhisper()
-        with patch("buzz.transcriber.recording_transcriber.whisper.Whisper", FakeWhisper):
+        with patch("whisper.Whisper", FakeWhisper):
             t._transcribe_whisper(np.ones(100, dtype=np.float32), model, "dynamic")
 
         assert model.transcribe.call_args.kwargs["initial_prompt"] == "dynamic"
@@ -443,7 +436,7 @@ class TestEffectivePrompt:
 
         model = FakeFasterWhisper()
         with patch(
-            "buzz.transcriber.recording_transcriber.faster_whisper.WhisperModel",
+            "faster_whisper.WhisperModel",
             FakeFasterWhisper,
         ):
             t._transcribe_faster_whisper(
@@ -484,7 +477,7 @@ class TestEffectivePrompt:
 
         model = FakeTransformers()
         with patch(
-            "buzz.transcriber.recording_transcriber.TransformersTranscriber",
+            "buzz.transformers_whisper.TransformersTranscriber",
             FakeTransformers,
         ):
             t._transcribe_hugging_face(np.ones(100, dtype=np.float32), model)
@@ -771,7 +764,7 @@ class TestStartLocalWhisperServer:
         with patch("buzz.transcriber.recording_transcriber.subprocess.Popen", return_value=process) as popen, \
              patch("buzz.transcriber.recording_transcriber.time.sleep"), \
              patch("buzz.transcriber.recording_transcriber._", lambda s: s), \
-             patch("buzz.transcriber.recording_transcriber.OpenAI") as MockOpenAI:
+             patch("openai.OpenAI") as MockOpenAI:
             t.is_running = True
             t.start_local_whisper_server()
 
@@ -779,6 +772,26 @@ class TestStartLocalWhisperServer:
         cmd = popen.call_args[0][0]
         assert "--language" in cmd and "auto" in cmd
         assert any("transcription" in m.lower() for m in emitted)
+
+    def test_server_runs_on_discrete_gpu(self, monkeypatch):
+        from buzz.transcriber import whisper_cpp
+        monkeypatch.delitem(os.environ, "GGML_VK_VISIBLE_DEVICES", raising=False)
+        monkeypatch.delitem(whisper_cpp.app_env, "GGML_VK_VISIBLE_DEVICES", raising=False)
+        t = make_transcriber()
+
+        process = MagicMock()
+        process.poll.return_value = None
+        process.stderr = []
+
+        with patch("buzz.transcriber.recording_transcriber.subprocess.Popen", return_value=process) as popen, \
+             patch("buzz.transcriber.recording_transcriber.time.sleep"), \
+             patch("buzz.transcriber.recording_transcriber._", lambda s: s), \
+             patch("buzz.transcriber.whisper_cpp.DISCRETE_GPU_INDEX", 1), \
+             patch("openai.OpenAI"):
+            t.is_running = True
+            t.start_local_whisper_server()
+
+        assert popen.call_args.kwargs["env"]["GGML_VK_VISIBLE_DEVICES"] == "1"
 
     def test_failure_emits_error_message(self):
         t = make_transcriber()

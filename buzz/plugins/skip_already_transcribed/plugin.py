@@ -1,3 +1,4 @@
+import glob
 import logging
 import os
 import re
@@ -50,6 +51,22 @@ class SkipAlreadyTranscribedPlugin(BuzzPlugin):
     def check_skip(
         self, task, context: PluginContext
     ) -> Optional[List]:
+        from buzz.transcriber.transcriber import FileTranscriptionTask
+
+        # URL downloads are saved under a fixed temp name ("audio.wav"), which
+        # says nothing about the source and would match unrelated results, so
+        # only the source URL stored in the database can identify them.
+        if getattr(task, "source", None) == FileTranscriptionTask.Source.URL_IMPORT:
+            url = getattr(task, "url", None)
+            if not url or not context.config.get("check_database"):
+                return None
+            segments = self._find_db_segments_by_url(url, context)
+            if segments is not None:
+                context.log.info(
+                    "Skipping transcription: found prior DB record for %s", url
+                )
+            return segments
+
         file_path = task.original_file_path or task.file_path
         if not file_path:
             return None
@@ -75,11 +92,22 @@ class SkipAlreadyTranscribedPlugin(BuzzPlugin):
         return None
 
     def _find_result_file_segments(self, file_path: str, task, context: PluginContext):
+        from buzz.paths import safe_filename_component
         from buzz.transcriber.transcriber import OutputFormat
 
         stem = Path(file_path).stem
         if stem.endswith("_speech"):
             stem = stem[:-7]
+        # Match the name get_output_file_path writes, e.g. "what?" -> "what_"
+        stem = safe_filename_component(stem)
+
+        # A bare "{stem}*" would also match the results of "episode10.mp3"
+        # when looking for "episode1.mp3", so only accept the file name itself
+        # or the name the export template gives it
+        patterns = [glob.escape(stem)]
+        template_pattern = self._export_name_pattern(stem)
+        if template_pattern is not None and template_pattern not in patterns:
+            patterns.append(template_pattern)
 
         search_dirs = [Path(file_path).parent]
         if task.output_directory:
@@ -89,11 +117,24 @@ class SkipAlreadyTranscribedPlugin(BuzzPlugin):
             if not search_dir.is_dir():
                 continue
             for fmt in OutputFormat:
-                for candidate in search_dir.glob(f"{stem}*.{fmt.value}"):
-                    segments = self._parse_result_file(candidate, fmt, context)
-                    if segments is not None:
-                        return segments
+                for pattern in patterns:
+                    for candidate in search_dir.glob(f"{pattern}.{fmt.value}"):
+                        segments = self._parse_result_file(candidate, fmt, context)
+                        if segments is not None:
+                            return segments
         return None
+
+    def _export_name_pattern(self, stem: str) -> Optional[str]:
+        from buzz.settings.settings import Settings
+
+        template = Settings().get_default_export_file_template()
+        if "{{ input_file_name }}" not in template:
+            return None
+        return re.sub(
+            r"\{\{ (\w+) \}\}",
+            lambda m: glob.escape(stem) if m.group(1) == "input_file_name" else "*",
+            glob.escape(template),
+        )
 
     def _parse_result_file(self, path: Path, fmt, context: PluginContext):
         from buzz.transcriber.transcriber import OutputFormat, Segment
@@ -135,15 +176,14 @@ class SkipAlreadyTranscribedPlugin(BuzzPlugin):
     def _parse_vtt(self, text: str) -> List:
         from buzz.transcriber.transcriber import Segment
 
+        timestamp = r"(\d+:\d+:\d+\.\d+|[0-5]\d:[0-5]\d\.\d{3})"
         segments = []
         blocks = re.split(r"\n\n+", text.strip())
         for block in blocks:
             lines = block.strip().splitlines()
             if len(lines) < 2:
                 continue
-            m = re.match(
-                r"(\d+:\d+:\d+\.\d+) --> (\d+:\d+:\d+\.\d+)", lines[0]
-            )
+            m = re.match(rf"{timestamp} --> {timestamp}", lines[0])
             if not m:
                 continue
             start = self._ts_to_ms(m.group(1))
@@ -154,17 +194,30 @@ class SkipAlreadyTranscribedPlugin(BuzzPlugin):
 
     def _ts_to_ms(self, ts: str) -> int:
         parts = ts.split(":")
+        if len(parts) == 2:
+            parts.insert(0, "0")
         h, m, s = int(parts[0]), int(parts[1]), float(parts[2])
-        return int((h * 3600 + m * 60 + s) * 1000)
+        return round((h * 3600 + m * 60 + s) * 1000)
 
     def _find_db_segments(self, file_path: str, context: PluginContext):
+        service = context.transcription_service
+        filename = os.path.basename(file_path)
+        return self._load_db_segments(
+            lambda: service.find_completed_transcription_by_filename(filename),
+            context,
+        )
+
+    def _find_db_segments_by_url(self, url: str, context: PluginContext):
+        service = context.transcription_service
+        return self._load_db_segments(
+            lambda: service.find_completed_transcription_by_url(url), context
+        )
+
+    def _load_db_segments(self, find_id, context: PluginContext):
         from buzz.transcriber.transcriber import Segment
 
-        filename = os.path.basename(file_path)
         try:
-            tid = context.transcription_service.find_completed_transcription_by_filename(
-                filename
-            )
+            tid = find_id()
             if tid is None:
                 return None
             raw = context.transcription_service.get_transcription_segments(tid)
