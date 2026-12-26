@@ -1,4 +1,14 @@
-# Meeting Fork Development Baseline
+# Buzz Meeting 工程基线
+
+本分支基于 Buzz 1.4.6 的 [67db33ed190537f41e1db987a568ab95c96467b6](https://github.com/chidiwilliams/buzz/commit/67db33ed190537f41e1db987a568ab95c96467b6)。#54 压缩合并至 de01c7ca，文件树与原整合分支 2e64da36 相同。#55 先记录已整合的 35c381c4 祖先，再常规合并其后的 94 个提交。合入主线时请保留合并提交，以便后续直接合并 upstream/main。
+
+- 保留 fork 品牌、许可证、会议表、音轨与资料关联、增量分段、最终转写词序、审核和 AI Notes。普通文件沿用上游结构化说话人和元数据。共享 NeMo 内存优化、MSDD 人数参数与 Sortformer 适配，长文本对齐沿用上游分块处理。
+- 数据库增加普通转写和片段元数据、插件标识和参数。旧行使用空元数据和空插件配置。升级前备份数据库与关联目录，避免用旧程序回写新库。
+- Python 3.13 x64 和 uv.lock 为依赖基准。Demucs 改用 PyPI，旧工作树可能留下未跟踪的 demucs_repo，构建不再使用它。保留 whisper.cpp、whisper_diarization、deepmultilingualpunctuation 和 ctc_forced_aligner 四个子模块。构建脚本会应用 patches 下的补丁。
+- Windows 使用 CPU Torch 2.8.0，可选 CUDA 12.9。whisper.cpp 使用独立的 Vulkan 路径。安装版 CUDA 下载、重启切换、长音频和真实双轨设备需单独验证。构建命令见根 README，发布检查见 RELEASE_CHECKLIST.md。
+- 当前界面已有独立会议入口、详情、显式说话人生成与审核、API 和手动纪要及导出。自动化测试覆盖部分模拟流程。下一阶段验证录制到审核的完整操作，再完成纪要、资料管理与发布验收。
+
+## 历史记录（仅适用于 PR0）
 
 This file records facts that have already been verified for the PR0 development
 baseline. It is not a test report for every Buzz feature and does not claim that

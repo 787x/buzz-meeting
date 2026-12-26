@@ -7,8 +7,8 @@ msgid ""
 msgstr ""
 "Project-Id-Version: buzz\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-08-22 14:09+0300\n"
-"PO-Revision-Date: 2025-10-17 07:59+0200\n"
+"POT-Creation-Date: 2026-12-06 15:39+0200\n"
+"PO-Revision-Date: 2026-09-11 18:58+0300\n"
 "Last-Translator: Éric Duarte <contacto@ericdq.com>\n"
 "Language-Team: Catalan <jmas@softcatala.org>\n"
 "Language: ca\n"
@@ -61,6 +61,14 @@ msgstr "L'URL que heu introduït no és vàlid."
 msgid "Live Transcript Presentation"
 msgstr "Presentació de transcripció en directe"
 
+#: buzz/widgets/system_tray.py
+msgid "Show Buzz"
+msgstr "Mostra Buzz"
+
+#: buzz/widgets/system_tray.py buzz/widgets/menu_bar.py
+msgid "Quit"
+msgstr "Surt"
+
 #: buzz/widgets/preferences_dialog/shortcuts_editor_preferences_widget.py
 msgid "Reset to Defaults"
 msgstr "Restableix als valors predeterminats"
@@ -84,6 +92,11 @@ msgstr "Danès"
 #: buzz/transcriber/transcriber.py
 msgid "Dutch"
 msgstr "Holandès"
+
+#: buzz/widgets/preferences_dialog/general_preferences_widget.py
+#: buzz/transcriber/transcriber.py
+msgid "French"
+msgstr "Francés"
 
 #: buzz/widgets/preferences_dialog/general_preferences_widget.py
 #: buzz/transcriber/transcriber.py
@@ -126,6 +139,11 @@ msgstr "Rus"
 
 #: buzz/widgets/preferences_dialog/general_preferences_widget.py
 #: buzz/transcriber/transcriber.py
+msgid "Turkish"
+msgstr "Turc"
+
+#: buzz/widgets/preferences_dialog/general_preferences_widget.py
+#: buzz/transcriber/transcriber.py
 msgid "Ukrainian"
 msgstr "Ucraïnès"
 
@@ -148,6 +166,22 @@ msgstr "Idioma UI"
 #: buzz/widgets/preferences_dialog/general_preferences_widget.py
 msgid "Font Size"
 msgstr "Mida de la lletra"
+
+#: buzz/widgets/preferences_dialog/general_preferences_widget.py
+msgid "Minimize to system tray"
+msgstr "Minimitza a la safata del sistema"
+
+#: buzz/widgets/preferences_dialog/general_preferences_widget.py
+msgid "Close to system tray"
+msgstr "Tanca a la safata del sistema"
+
+#: buzz/widgets/preferences_dialog/general_preferences_widget.py
+msgid ""
+"Keep Buzz running when the main window is closed. Use Quit in the tray menu "
+"to exit."
+msgstr ""
+"Manté Buzz en execució quan es tanca la finestra principal. Utilitzeu Surt "
+"al menú de la safata per sortir."
 
 #: buzz/widgets/preferences_dialog/general_preferences_widget.py
 msgid "Test"
@@ -229,6 +263,11 @@ msgid "Disable GPU"
 msgstr "Desactiva la GPU"
 
 #: buzz/widgets/preferences_dialog/general_preferences_widget.py
+msgid "Prevent system sleep while transcriptions are queued"
+msgstr ""
+"Evita que el sistema entri en repòs mentre hi ha transcripcions a la cua"
+
+#: buzz/widgets/preferences_dialog/general_preferences_widget.py
 msgid "OpenAI API Key Test"
 msgstr "Prova de clau OpenAI API"
 
@@ -276,6 +315,10 @@ msgid "Delete processed files"
 msgstr "Eliminar fitxers processats"
 
 #: buzz/widgets/preferences_dialog/folder_watch_preferences_widget.py
+msgid "Note: Audio playback will not be available"
+msgstr "Nota: la reproducció d'àudio no estarà disponible"
+
+#: buzz/widgets/preferences_dialog/folder_watch_preferences_widget.py
 msgid "Input folder"
 msgstr "Carpeta d'entrada"
 
@@ -283,6 +326,11 @@ msgstr "Carpeta d'entrada"
 #: buzz/plugins/export_docx/plugin.py
 msgid "Output folder"
 msgstr "Carpeta de sortida"
+
+#: buzz/widgets/preferences_dialog/folder_watch_preferences_widget.py
+#: buzz/widgets/transcriber/file_transcriber_widget.py
+msgid "Speaker identification"
+msgstr "Identificació de parlants"
 
 #: buzz/widgets/preferences_dialog/folder_watch_preferences_widget.py
 msgid "Select Input Folder"
@@ -343,6 +391,18 @@ msgid "Huggingface ID of a Faster whisper model"
 msgstr "ID de la cara oculta d'un model de whisper més ràpid"
 
 #: buzz/widgets/preferences_dialog/models_preferences_widget.py
+msgid "Name for the custom model"
+msgstr "Nom del model personalitzat"
+
+#: buzz/widgets/preferences_dialog/models_preferences_widget.py
+msgid "Add local model file"
+msgstr "Afegeix un fitxer de model local"
+
+#: buzz/widgets/preferences_dialog/models_preferences_widget.py
+msgid "Add model from URL"
+msgstr "Afegeix un model des d’un URL"
+
+#: buzz/widgets/preferences_dialog/models_preferences_widget.py
 msgid "Download"
 msgstr "Descàrrega"
 
@@ -367,6 +427,24 @@ msgid "Download link to Whisper.cpp ggml model file"
 msgstr "Enllaç de descàrrega a Whisper.cpp fitxer de model ggml"
 
 #: buzz/widgets/preferences_dialog/models_preferences_widget.py
+#: buzz/widgets/transcriber/transcription_options_group_box.py
+#: buzz/widgets/recording_transcriber_widget.py
+msgid "Custom"
+msgstr "Personalitzat"
+
+#: buzz/widgets/preferences_dialog/models_preferences_widget.py
+msgid "Select Whisper.cpp model file"
+msgstr "Seleccioneu el fitxer de model de Whisper.cpp"
+
+#: buzz/widgets/preferences_dialog/models_preferences_widget.py
+msgid "Whisper.cpp model"
+msgstr "Model de Whisper.cpp"
+
+#: buzz/widgets/preferences_dialog/models_preferences_widget.py
+msgid "All files"
+msgstr "Tots els fitxers"
+
+#: buzz/widgets/preferences_dialog/models_preferences_widget.py
 msgid "Delete Model"
 msgstr "Suprimeix el model"
 
@@ -378,6 +456,19 @@ msgstr "Esteu segur que voleu suprimir el model seleccionat?"
 msgid "Download failed"
 msgstr "Descàrrega fallida"
 
+#: buzz/widgets/audio_file_player_loader.py
+msgid "Loading audio"
+msgstr "S'està carregant l'àudio"
+
+#: buzz/widgets/audio_file_player_loader.py
+#: buzz/widgets/transcription_viewer/speaker_identification_widget.py
+msgid "Could not load audio"
+msgstr "No s'ha pogut carregar l'àudio"
+
+#: buzz/widgets/audio_file_player_loader.py
+msgid "Audio file not found: {}"
+msgstr "No s'ha trobat el fitxer d'àudio: {}"
+
 #: buzz/widgets/record_button.py buzz/widgets/main_window_toolbar.py
 msgid "Record"
 msgstr "Enregistra"
@@ -387,7 +478,7 @@ msgid "Stop"
 msgstr "Atura"
 
 #: buzz/widgets/transcriber/languages_combo_box.py
-#: buzz/transcriber/transcriber.py
+#: buzz/widgets/transcriber/transcription_options_group_box.py
 msgid "Detect Language"
 msgstr "Detecta l'idioma"
 
@@ -543,6 +634,55 @@ msgstr "Extreu la veu"
 msgid "Export:"
 msgstr "Exporta:"
 
+#: buzz/widgets/transcriber/speaker_identification_options_widget.py
+msgid "Identify speakers"
+msgstr "Identifica els parlants"
+
+#: buzz/widgets/transcriber/speaker_identification_options_widget.py
+msgid ""
+"Identify speakers after transcription and add speaker labels to the exported "
+"transcripts. Transcription will take longer."
+msgstr ""
+"Identifica els parlants després de la transcripció i afegeix etiquetes de "
+"parlant a les transcripcions exportades. La transcripció trigarà més."
+
+#: buzz/widgets/transcriber/speaker_identification_options_widget.py
+#: buzz/widgets/transcription_viewer/speaker_identification_widget.py
+msgid "MSDD"
+msgstr "MSDD"
+
+#: buzz/widgets/transcriber/speaker_identification_options_widget.py
+#: buzz/widgets/transcription_viewer/speaker_identification_widget.py
+msgid "Sortformer"
+msgstr "Sortformer"
+
+#: buzz/widgets/transcriber/speaker_identification_options_widget.py
+#: buzz/widgets/transcription_viewer/speaker_identification_widget.py
+msgid "Auto"
+msgstr "Auto"
+
+#: buzz/widgets/transcriber/speaker_identification_options_widget.py
+#: buzz/widgets/transcription_viewer/speaker_identification_widget.py
+msgid "Set the known number of speakers, or use Auto to detect it."
+msgstr ""
+"Indiqueu el nombre conegut de parlants o utilitzeu Auto per detectar-lo."
+
+#: buzz/widgets/transcriber/speaker_identification_options_widget.py
+#: buzz/widgets/transcription_viewer/speaker_identification_widget.py
+msgid "Merge speaker sentences"
+msgstr "Fusiona les frases del parlant"
+
+#: buzz/widgets/transcriber/speaker_identification_options_widget.py
+#: buzz/widgets/transcription_viewer/speaker_identification_widget.py
+msgid "Speakers:"
+msgstr "Parlants:"
+
+#: buzz/widgets/transcriber/speaker_identification_options_widget.py
+#: buzz/widgets/transcription_tasks_table_widget.py
+#: buzz/plugins/ai_summary/plugin.py
+msgid "Model"
+msgstr "Model"
+
 #: buzz/widgets/transcriber/hugging_face_search_line_edit.py
 msgid "Huggingface ID of a model"
 msgstr "ID de la cara oculta d'un model"
@@ -603,11 +743,6 @@ msgstr "Omès"
 #: buzz/widgets/transcription_tasks_table_widget.py
 msgid "File Name / URL"
 msgstr "Nom del fitxer / URL"
-
-#: buzz/widgets/transcription_tasks_table_widget.py
-#: buzz/plugins/ai_summary/plugin.py
-msgid "Model"
-msgstr "Model"
 
 #: buzz/widgets/transcription_tasks_table_widget.py
 msgid "Task"
@@ -685,6 +820,51 @@ msgstr ""
 "trobat.No s'ha pogut reiniciar la transcripció: no s'ha trobat el "
 "treballador del transcriptor."
 
+#: buzz/widgets/cuda_installer_widget.py
+msgid "Nvidia GPU Acceleration"
+msgstr "Acceleració GPU Nvidia"
+
+#: buzz/widgets/cuda_installer_widget.py
+msgid "Install Nvidia GPU Acceleration?"
+msgstr "Voleu instal·lar l'acceleració per a GPU Nvidia?"
+
+#: buzz/widgets/cuda_installer_widget.py
+msgid ""
+"Installing GPU acceleration for Nvidia GPUS allows Buzz to transcribe audio "
+"significantly faster using CUDA. For other GPU brands this acceleration will "
+"have no effect. CUDA is not needed to run whisper.cpp.\n"
+"\n"
+"This will download and install PyTorch with CUDA support (~8 GB). Buzz must "
+"be restarted after installation."
+msgstr ""
+"L'acceleració GPU per a Nvidia permet a Buzz transcriure àudio "
+"significativament més ràpid mitjançant CUDA. Per a altres marques de GPU, "
+"aquesta acceleració no tindrà cap efecte. CUDA no és necessari per executar "
+"whisper.cpp.\n"
+"\n"
+"Això descarregarà i instal·larà PyTorch amb suport CUDA (~8 GB). Buzz s'ha "
+"de reiniciar després de la instal·lació."
+
+#: buzz/widgets/cuda_installer_widget.py
+msgid "Install GPU Support"
+msgstr "Instal·lar suport GPU"
+
+#: buzz/widgets/cuda_installer_widget.py
+msgid "Not Now"
+msgstr "Ara no"
+
+#: buzz/widgets/cuda_installer_widget.py
+msgid "Installation complete! Restart Buzz to enable GPU acceleration."
+msgstr "Instal·lació completada! Reinicieu Buzz per activar l'acceleració GPU."
+
+#: buzz/widgets/cuda_installer_widget.py buzz/widgets/about_dialog.py
+msgid "Close"
+msgstr "Tanca"
+
+#: buzz/widgets/cuda_installer_widget.py
+msgid "Installation failed: {}"
+msgstr "La instal·lació ha fallat: {}"
+
 #: buzz/widgets/recording_transcriber_widget.py
 msgid "Live Recording"
 msgstr "Enregistrament en directe"
@@ -720,10 +900,6 @@ msgstr "Clar"
 #: buzz/widgets/recording_transcriber_widget.py
 msgid "Dark"
 msgstr "Fosc"
-
-#: buzz/widgets/recording_transcriber_widget.py
-msgid "Custom"
-msgstr "Personalitzat"
 
 #: buzz/widgets/recording_transcriber_widget.py
 msgid "Text Color"
@@ -810,6 +986,18 @@ msgid "Remove"
 msgstr "Elimina"
 
 #: buzz/widgets/plugins_dialog/plugins_dialog.py
+msgid ""
+"Could not install the plugin:\n"
+"{}"
+msgstr ""
+"No s'ha pogut instal·lar el connector:\n"
+"{}"
+
+#: buzz/widgets/plugins_dialog/plugins_dialog.py
+msgid "Installing plugin..."
+msgstr "S'està instal·lant el connector..."
+
+#: buzz/widgets/plugins_dialog/plugins_dialog.py
 msgid "Remove plugin"
 msgstr "Elimina el connector"
 
@@ -826,20 +1014,8 @@ msgid "Plugin URL (.zip):"
 msgstr "URL del connector (.zip):"
 
 #: buzz/widgets/plugins_dialog/plugins_dialog.py
-msgid "Installing plugin..."
-msgstr "S'està instal·lant el connector..."
-
-#: buzz/widgets/plugins_dialog/plugins_dialog.py
 msgid "Add plugin failed"
 msgstr "No s'ha pogut afegir el connector"
-
-#: buzz/widgets/plugins_dialog/plugins_dialog.py
-msgid ""
-"Could not install the plugin:\n"
-"{}"
-msgstr ""
-"No s'ha pogut instal·lar el connector:\n"
-"{}"
 
 #: buzz/widgets/plugins_dialog/plugin_settings_dialog.py
 msgid "Plugin not available."
@@ -897,6 +1073,14 @@ msgstr "Descàrrega completada!"
 msgid "Failed to run the installer: {}"
 msgstr "No s'ha pogut executar l'instal·lador: {}"
 
+#: buzz/widgets/about_dialog.py buzz/widgets/menu_bar.py
+msgid "About"
+msgstr "Quant a"
+
+#: buzz/widgets/about_dialog.py
+msgid "Version"
+msgstr "Versió"
+
 #: buzz/widgets/about_dialog.py
 msgid "Check for updates"
 msgstr "Comprova si hi ha actualitzacions"
@@ -904,6 +1088,10 @@ msgstr "Comprova si hi ha actualitzacions"
 #: buzz/widgets/about_dialog.py
 msgid "Show logs"
 msgstr "Mostra els registres"
+
+#: buzz/widgets/about_dialog.py
+msgid "Install CUDA Acceleration"
+msgstr "Instal·lar acceleració CUDA"
 
 #: buzz/widgets/about_dialog.py
 msgid "You're up to date!"
@@ -1108,6 +1296,10 @@ msgstr "Clau API necessària"
 msgid "Please enter OpenAI API Key in preferences"
 msgstr "Introduïu la clau API d'OpenAI a les preferències"
 
+#: buzz/widgets/transcription_viewer/transcription_viewer_widget.py
+msgid "Speaker identification is already in progress in another window"
+msgstr "La identificació de parlants ja està en curs en una altra finestra"
+
 #: buzz/widgets/transcription_viewer/transcription_resizer_widget.py
 msgid "Settings"
 msgstr "Configuració"
@@ -1188,6 +1380,10 @@ msgstr ""
 "Internet i torneu-ho a intentar."
 
 #: buzz/widgets/transcription_viewer/speaker_identification_widget.py
+msgid "5/8 Preparing transcripts"
+msgstr "5/8 Preparant transcripcions"
+
+#: buzz/widgets/transcription_viewer/speaker_identification_widget.py
 msgid "0/0 Error identifying speakers"
 msgstr "0/0 Error en identificar parlants"
 
@@ -1213,10 +1409,6 @@ msgstr "3/8 Carregant el model d'alineació"
 #: buzz/widgets/transcription_viewer/speaker_identification_widget.py
 msgid "4/8 Processing audio"
 msgstr "4/8 Processant àudio"
-
-#: buzz/widgets/transcription_viewer/speaker_identification_widget.py
-msgid "5/8 Preparing transcripts"
-msgstr "5/8 Preparant transcripcions"
 
 #: buzz/widgets/transcription_viewer/speaker_identification_widget.py
 msgid "6/8 Identifying speakers"
@@ -1247,27 +1439,6 @@ msgid "Audio file not found"
 msgstr "Fitxer d'àudio no trobat"
 
 #: buzz/widgets/transcription_viewer/speaker_identification_widget.py
-msgid "MSDD"
-msgstr "MSDD"
-
-#: buzz/widgets/transcription_viewer/speaker_identification_widget.py
-msgid "Sortformer"
-msgstr "Sortformer"
-
-#: buzz/widgets/transcription_viewer/speaker_identification_widget.py
-msgid "Speakers:"
-msgstr "Parlants:"
-
-#: buzz/widgets/transcription_viewer/speaker_identification_widget.py
-msgid "Auto"
-msgstr "Auto"
-
-#: buzz/widgets/transcription_viewer/speaker_identification_widget.py
-msgid "Set the known number of speakers, or use Auto to detect it."
-msgstr ""
-"Indiqueu el nombre conegut de parlants o utilitzeu Auto per detectar-lo."
-
-#: buzz/widgets/transcription_viewer/speaker_identification_widget.py
 msgid "Step 2: Name speakers"
 msgstr "Pas 2: Anomena els parlants"
 
@@ -1276,8 +1447,8 @@ msgid "Play sample"
 msgstr "Reprodueix la mostra"
 
 #: buzz/widgets/transcription_viewer/speaker_identification_widget.py
-msgid "Merge speaker sentences"
-msgstr "Fusiona les frases del parlant"
+msgid "Save as new recording"
+msgstr "Desa com a enregistrament nou"
 
 #: buzz/widgets/transcription_viewer/speaker_identification_widget.py
 msgid "Save"
@@ -1290,6 +1461,10 @@ msgstr "Cancel·lant..."
 #: buzz/widgets/transcription_viewer/speaker_identification_widget.py
 msgid "Cancelled"
 msgstr "Cancel·lat"
+
+#: buzz/widgets/transcription_viewer/speaker_identification_widget.py
+msgid "Showing the result of the previous identification"
+msgstr "Es mostra el resultat de la identificació anterior"
 
 #: buzz/widgets/transcription_viewer/export_transcription_menu.py
 msgid "DOCX – Speakers"
@@ -1334,10 +1509,6 @@ msgstr "Importa l'URL..."
 #: buzz/widgets/menu_bar.py
 msgid "Import Folder..."
 msgstr "Importa carpeta..."
-
-#: buzz/widgets/menu_bar.py
-msgid "About"
-msgstr "Quant a"
 
 #: buzz/widgets/menu_bar.py
 msgid "Preferences..."
@@ -1411,16 +1582,8 @@ msgid "Korean"
 msgstr "Coreà"
 
 #: buzz/transcriber/transcriber.py
-msgid "French"
-msgstr "Francés"
-
-#: buzz/transcriber/transcriber.py
 msgid "Portuguese"
 msgstr "Portuguès"
-
-#: buzz/transcriber/transcriber.py
-msgid "Turkish"
-msgstr "Turc"
 
 #: buzz/transcriber/transcriber.py
 msgid "Arabic"
@@ -1754,6 +1917,26 @@ msgstr "Sundanès"
 msgid "Cantonese"
 msgstr "Cantonès"
 
+#: buzz/transcriber/speaker_identifier.py
+msgid ""
+"Most of the transcript does not match the audio. Check that the audio file, "
+"language and timestamps are correct."
+msgstr ""
+"La major part de la transcripció no coincideix amb l'àudio. Comproveu que el "
+"fitxer d'àudio, l'idioma i les marques de temps siguin correctes."
+
+#: buzz/transcriber/speaker_identifier.py
+msgid ""
+"This transcript is too long to align at once. Its segments may have no "
+"usable timestamps."
+msgstr ""
+"Aquesta transcripció és massa llarga per alinear-la d'una vegada. És "
+"possible que els seus segments no tinguin marques de temps utilitzables."
+
+#: buzz/transcriber/recording_transcriber.py
+msgid "The transcription engine failed to start."
+msgstr ""
+
 #: buzz/transcriber/recording_transcriber.py buzz/model_loader.py
 msgid "A connection error occurred"
 msgstr "S'ha produït un error de connexió"
@@ -1898,6 +2081,13 @@ msgstr "Deixeu-ho buit per desar al costat del fitxer d'origen."
 msgid "Include timestamps"
 msgstr "Inclou marques de temps"
 
+#: buzz/plugins/engines.py
+#, python-brace-format
+msgid ""
+"The transcription engine is not available. Enable the plugin '{plugin}' in "
+"Help > Plugins."
+msgstr ""
+
 #: buzz/plugins/transcript_resizer/plugin.py
 msgid "Automatic Transcript Resizer"
 msgstr "Redimensionador automàtic de transcripcions"
@@ -1924,18 +2114,6 @@ msgstr "Puntuació"
 #: buzz/plugins/transcript_resizer/plugin.py
 msgid "Maximum subtitle length"
 msgstr "Longitud màxima del subtítol"
-
-#: buzz/plugins/deep_filter_net/plugin.py
-msgid "DeepFilterNet Noise Reduction"
-msgstr "Reducció de soroll DeepFilterNet"
-
-#: buzz/plugins/deep_filter_net/plugin.py
-msgid "Removes background noise using DeepFilterNet3 before transcription."
-msgstr "Elimina el soroll de fons amb DeepFilterNet3 abans de la transcripció."
-
-#: buzz/plugins/deep_filter_net/plugin.py
-msgid "Keep denoised file after transcription"
-msgstr "Conserva el fitxer sense soroll després de la transcripció"
 
 #: buzz/plugins/skip_already_transcribed/plugin.py
 msgid "Skip Already Transcribed"
@@ -1970,6 +2148,35 @@ msgid ""
 msgstr ""
 "Omet si aquest fitxer ja s'ha transcrit i el registre existeix a la base de "
 "dades"
+
+#: buzz/plugins/reexport_after_editing/plugin.py
+msgid "Re-export after editing"
+msgstr "Torna a exportar després d'editar"
+
+#: buzz/plugins/reexport_after_editing/plugin.py
+msgid ""
+"When a transcript is changed in the transcript viewer, export it again in "
+"the formats chosen when it was transcribed, once the viewer is closed. "
+"Transcripts that were not exported are skipped."
+msgstr ""
+"Quan es modifica una transcripció al visualitzador de transcripcions, la "
+"torna a exportar en els formats triats en transcriure-la, un cop es tanca el "
+"visualitzador. Les transcripcions que no es van exportar s'ometen."
+
+#: buzz/plugins/reexport_after_editing/plugin.py
+msgid "File name"
+msgstr "Nom del fitxer"
+
+#: buzz/plugins/reexport_after_editing/plugin.py
+msgid ""
+"Name of the exported files, without extension. Available variables: "
+"{{ input_file_name }}, {{ task }}, {{ language }}, {{ model_type }}, "
+"{{ model_size }}, {{ date_time }}. A file with the same name is overwritten."
+msgstr ""
+"Nom dels fitxers exportats, sense extensió. Variables disponibles: "
+"{{ input_file_name }}, {{ task }}, {{ language }}, {{ model_type }}, "
+"{{ model_size }}, {{ date_time }}. Un fitxer amb el mateix nom se "
+"sobreescriu."
 
 #: buzz/plugins/ai_summary/plugin.py
 msgid "AI Summary"
@@ -2007,61 +2214,68 @@ msgstr "Desa el resum en un fitxer"
 msgid "Output folder (for file)"
 msgstr "Carpeta de sortida (per al fitxer)"
 
-#: buzz/widgets/preferences_dialog/general_preferences_widget.py
-msgid "Prevent system sleep while transcriptions are queued"
+#: buzz/plugins/gigaam/plugin.py
+msgid ""
+"GigaAM Multilingual-v2 speech recognition on the CPU. Supports 21 languages, "
+"including Bashkir, Tatar and Kazakh."
 msgstr ""
-"Evita que el sistema entri en repòs mentre hi ha transcripcions a la cua"
+
+#: buzz/plugins/gigaam/plugin.py
+#, python-brace-format
+msgid "Multilingual-v2 (ONNX INT8, {size} MB)"
+msgstr ""
+
+#: buzz/plugins/gigaam/plugin.py
+msgid "Downloaded from Hugging Face on first use."
+msgstr ""
+
+#: buzz/plugins/gigaam/plugin.py
+msgid "Kyrgyz"
+msgstr ""
+
+#: buzz/plugins/gigaam/plugin.py
+#, fuzzy
+msgid "Maximum segment length (seconds)"
+msgstr "Interval de combinació (segons)"
+
+#: buzz/plugins/gigaam/plugin.py
+msgid ""
+"Audio is split at pauses into pieces of at most this length. Shorter pieces "
+"give shorter subtitle lines."
+msgstr ""
+
+#: buzz/plugins/gigaam/plugin.py
+msgid "The GigaAM model is not downloaded."
+msgstr ""
+
+#: buzz/plugins/gigaam/plugin.py
+msgid "GigaAM requires an audio file."
+msgstr ""
+
+#: buzz/plugins/gigaam/plugin.py
+#, fuzzy
+msgid "GigaAM speech recognition"
+msgstr "Configuració del reconeixement de veu"
+
+#: buzz/plugins/gigaam/plugin.py
+msgid ""
+"Adds the GigaAM Multilingual-v2 engine to the Model list of file and live "
+"transcription. It runs on the CPU and supports 21 languages, including "
+"Bashkir, Tatar and Kazakh. The model (811 MB) is downloaded on first use."
+msgstr ""
+
+#: buzz/plugins/gigaam/plugin.py
+msgid "CPU threads"
+msgstr ""
+
+#: buzz/plugins/gigaam/plugin.py
+msgid "Number of CPU threads GigaAM uses."
+msgstr ""
 
 #: buzz/file_transcriber_queue_worker.py
 msgid ""
-"Speech extraction failed! Check your internet connection \\u2014 a model may "
-"need to be downloaded."
+"Speech extraction failed! Check your internet connection — a model may need "
+"to be downloaded."
 msgstr ""
 "Ha fallat l'extracció de veu! Comproveu la vostra connexió a Internet — pot "
 "ser que s'hagi de descarregar un model."
-
-#~ msgid "Live recording mode:"
-#~ msgstr "Mode d'enregistrament en directe:"
-
-#~ msgid "Comma-separated, e.g. \"0.0, 0.2, 0.4, 0.6, 0.8, 1.0\""
-#~ msgstr "Separat per comes, p. ex. «0.0, 0.2, 0.4, 0.6, 0.8, 1.0»"
-
-#~ msgid "Temperature:"
-#~ msgstr "Temperatura:"
-
-#~ msgid "Please translate each text sent to you from English to Spanish."
-#~ msgstr "Si us plau, tradueix cada text que t'enviï de l'anglès al castellà."
-
-#~ msgid "Translation error, see logs!"
-#~ msgstr "Error de traducció, vegeu els registres!"
-
-#~ msgid "Snap permission notice"
-#~ msgstr "Avís de permís d'ajust"
-
-#~ msgid ""
-#~ "Detected missing permissions, please check that snap permissions have "
-#~ "been granted"
-#~ msgstr ""
-#~ "S'han detectat permisos que manquen, comproveu que s'han concedit "
-#~ "permisos de captura"
-
-#~ msgid ""
-#~ "To enable necessary permissions run the following commands in the terminal"
-#~ msgstr ""
-#~ "Per habilitar els permisos necessaris, executeu les ordres següents al "
-#~ "terminal"
-
-#~ msgid "Close"
-#~ msgstr "Tanca"
-
-#~ msgid "Enter instructions for AI on how to translate..."
-#~ msgstr "Introduïu les instruccions per a la IA sobre com traduir..."
-
-#~ msgid "ID"
-#~ msgstr "ID"
-
-#~ msgid "Undo"
-#~ msgstr "Desfés"
-
-#~ msgid "Redo"
-#~ msgstr "Refés"

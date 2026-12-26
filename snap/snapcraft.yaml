@@ -13,7 +13,7 @@ base: core24
 version: git
 title: Buzz
 summary: Buzz, offline audio transcription and translation
-website: https://buzzcaptions.com
+website: https://github.com/chidiwilliams/buzz
 source-code: https://github.com/chidiwilliams/buzz
 issues: https://github.com/chidiwilliams/buzz/issues
 contact: https://github.com/chidiwilliams
@@ -221,7 +221,6 @@ parts:
       cp -r $CRAFT_PART_BUILD/buzz $CRAFT_PART_INSTALL/
       cp -r $CRAFT_PART_BUILD/ctc_forced_aligner $CRAFT_PART_INSTALL/
       cp -r $CRAFT_PART_BUILD/deepmultilingualpunctuation $CRAFT_PART_INSTALL/
-      cp -r $CRAFT_PART_BUILD/demucs_repo $CRAFT_PART_INSTALL/
       cp -r $CRAFT_PART_BUILD/whisper_diarization $CRAFT_PART_INSTALL/
 
       # Create desktop file

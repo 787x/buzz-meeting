@@ -1,4 +1,5 @@
 import enum
+import json
 import logging
 from dataclasses import dataclass
 from typing import Optional
@@ -51,6 +52,7 @@ class Column(enum.Enum):
     TRANSLATION = enum.auto()
     TRANSCRIPTION_ID = enum.auto()
     SPEAKER = enum.auto()
+    METADATA = enum.auto()
 
 
 @dataclass
@@ -83,7 +85,8 @@ def parse_timestamp(timestamp_str: str) -> Optional[int]:
             return None
 
         seconds = int(seconds_parts[0])
-        milliseconds = int(seconds_parts[1]) if len(seconds_parts) > 1 else 0
+        fraction = seconds_parts[1] if len(seconds_parts) > 1 else "0"
+        milliseconds = int(fraction[:3].ljust(3, "0"))
 
         total_ms = hours * 3600 * 1000 + minutes * 60 * 1000 + seconds * 1000 + milliseconds
         return total_ms
@@ -137,11 +140,6 @@ class TimeStampLineEdit(QLineEdit):
         super().focusOutEvent(event)
 
 
-class TimeStampDelegate(QStyledItemDelegate):
-    def displayText(self, value, locale):
-        return to_timestamp(value)
-
-
 class TimeStampEditorDelegate(QStyledItemDelegate):
     """Delegate for editing timestamps with overlap prevention"""
 
@@ -189,8 +187,17 @@ class TimeStampEditorDelegate(QStyledItemDelegate):
 
             # Check if new start overlaps with previous segment's end
             if current_row > 0:
+                prev_start_time_ms = model.record(current_row - 1).value("start_time")
                 prev_end_time_ms = model.record(current_row - 1).value("end_time")
                 if prev_end_time_ms is not None and new_value_ms < prev_end_time_ms:
+                    # Validate: previous segment must still end after it starts
+                    if new_value_ms <= prev_start_time_ms:
+                        logging.warning(
+                            f"Start time ({new_value_ms}) must be greater than "
+                            f"previous segment's start time ({prev_start_time_ms})"
+                        )
+                        return
+
                     # Update previous segment's end to match new start
                     model.setData(model.index(current_row - 1, end_col), new_value_ms)
 
@@ -210,7 +217,16 @@ class TimeStampEditorDelegate(QStyledItemDelegate):
             # Check if new end overlaps with next segment's start
             if current_row < model.rowCount() - 1:
                 next_start_time_ms = model.record(current_row + 1).value("start_time")
+                next_end_time_ms = model.record(current_row + 1).value("end_time")
                 if next_start_time_ms is not None and new_value_ms > next_start_time_ms:
+                    # Validate: next segment must still start before it ends
+                    if new_value_ms >= next_end_time_ms:
+                        logging.warning(
+                            f"End time ({new_value_ms}) must be less than "
+                            f"next segment's end time ({next_end_time_ms})"
+                        )
+                        return
+
                     # Update next segment's start to match new end
                     model.setData(model.index(current_row + 1, start_col), new_value_ms)
 
@@ -333,6 +349,39 @@ class TranscriptionSegmentModel(QSqlTableModel):
         self.setTable("transcription_segment")
         self.setEditStrategy(QSqlTableModel.EditStrategy.OnFieldChange)
         self.setFilter(f"transcription_id = '{transcription_id}'")
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if index.isValid() and role == Qt.ItemDataRole.ToolTipRole:
+            metadata = self._metadata(index.row())
+            if metadata:
+                return "\n".join(f"{key}: {value}" for key, value in metadata)
+
+        return super().data(index, role)
+
+    def _metadata(self, row: int) -> list[tuple[str, str]]:
+        """Return the segment metadata as a flat list of key-value pairs."""
+        raw_metadata = self.record(row).value("metadata")
+        if not raw_metadata:
+            return []
+
+        try:
+            metadata = json.loads(raw_metadata)
+        except (TypeError, json.JSONDecodeError):
+            return []
+
+        if not isinstance(metadata, list):
+            return []
+
+        pairs = []
+        for entry in metadata:
+            if not isinstance(entry, dict):
+                continue
+            for key, value in entry.items():
+                key = str(key).strip()
+                value = str(value).strip()
+                if key:
+                    pairs.append((key, value))
+        return pairs
 
 
 class TranscriptionSegmentsEditorWidget(QTableView):

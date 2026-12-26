@@ -61,6 +61,9 @@ class WhisperDiarizationRunner:
             raise SpeakerDiarizationUnavailableError("torch is not available") from exc
 
         try:
+            from buzz.transcriber.nemo_memory_patch import patch_nemo_memory_use
+
+            patch_nemo_memory_use()
             if self._backend is SpeakerDiarizationBackend.MSDD:
                 from whisper_diarization.diarization import MSDDDiarizer
 

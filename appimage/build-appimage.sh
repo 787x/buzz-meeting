@@ -45,10 +45,32 @@ rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin" \
          "$APPDIR/usr/share/applications" \
          "$APPDIR/usr/share/icons/hicolor/scalable/apps" \
+         "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
          "$APPDIR/usr/share/metainfo"
 
 # Copy entire PyInstaller output into usr/bin/
 cp -a "$PROJECT_DIR/dist/Buzz/." "$APPDIR/usr/bin/"
+
+# Strip the executable-stack flag from bundled shared objects. uv's
+# python-build-standalone marks libpython PT_GNU_STACK=RWE, and kernels from
+# Linux 7.0 (Ubuntu 26.04) on refuse that at dlopen time, so the app dies with
+# "cannot enable executable stack as shared object requires: Invalid argument".
+# Patch the AppDir copy, never the shared uv Python cache.
+echo "==> Clearing executable-stack flags..."
+uv run --no-project "$SCRIPT_DIR/clear-execstack.py" "$APPDIR/usr/bin"
+
+# Bundle uv: the in-app CUDA installer needs it to build the private CUDA venv.
+# The AppImage ships no standalone interpreter, and the host's python3 is
+# whatever the distro installed — on Ubuntu 26.04 that is 3.14, which has no
+# torch wheels. uv downloads a CPython matching the one Buzz is frozen with.
+echo "==> Bundling uv..."
+UV_BIN="$(command -v uv)"
+if [ -z "$UV_BIN" ]; then
+    echo "ERROR: uv not found in PATH; it is required for in-app CUDA installation." >&2
+    exit 1
+fi
+cp "$(readlink -f "$UV_BIN")" "$APPDIR/usr/bin/uv"
+chmod +x "$APPDIR/usr/bin/uv"
 
 # ── Step 3: Desktop integration ─────────────────────────────────────────────
 # Desktop file — Exec must be just the binary name for AppImage spec
@@ -66,7 +88,11 @@ MimeType=audio/mpeg;audio/wav;audio/ogg;audio/flac;video/mp4;video/webm;
 EOF
 cp "$APPDIR/Buzz.desktop" "$APPDIR/usr/share/applications/"
 
-# Icon (SVG at AppDir root + XDG hicolor location)
+# Icon (PNG + SVG at AppDir root + XDG hicolor locations). appimagetool builds
+# .DirIcon only from a PNG (or XPM) and refuses to package without a valid one.
+cp "$PROJECT_DIR/share/icons/io.github.chidiwilliams.Buzz.png" "$APPDIR/Buzz.png"
+cp "$PROJECT_DIR/share/icons/io.github.chidiwilliams.Buzz.png" \
+   "$APPDIR/usr/share/icons/hicolor/256x256/apps/Buzz.png"
 cp "$PROJECT_DIR/share/icons/io.github.chidiwilliams.Buzz.svg" "$APPDIR/Buzz.svg"
 cp "$PROJECT_DIR/share/icons/io.github.chidiwilliams.Buzz.svg" \
    "$APPDIR/usr/share/icons/hicolor/scalable/apps/Buzz.svg"
@@ -81,6 +107,11 @@ cat > "$APPDIR/AppRun" << 'APPRUN'
 #!/bin/bash
 SELF="$(readlink -f "$0")"
 APPDIR="$(dirname "$SELF")"
+
+# The type-2 runtime already exports this; re-exporting keeps it correct for
+# an extracted AppDir too, so buzz/cuda_manager.py's is_appimage() can tell
+# that Buzz itself is the running bundle.
+export APPDIR
 
 export PATH="$APPDIR/usr/bin:$PATH"
 export LD_LIBRARY_PATH="$APPDIR/usr/bin:${LD_LIBRARY_PATH:-}"
@@ -111,10 +142,26 @@ if [ ! -f "$RUNTIME" ]; then
         "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-${ARCH}"
 fi
 
-# Use APPIMAGETOOL_EXTRACT_AND_RUN when FUSE is unavailable (CI, containers)
+# Fall back to extract-and-run when FUSE is unavailable (CI, containers) or
+# unusable. Presence of `fusermount` is not enough: distros that ship only FUSE 3
+# (Ubuntu 25.10+, where /usr/bin/fusermount is a symlink to fusermount3) still
+# fail to mount appimagetool's FUSE 2 runtime. Probe it instead of guessing.
+#
+# The variable is APPIMAGE_EXTRACT_AND_RUN: it is read by the AppImage type-2
+# runtime, which is what appimagetool (itself an AppImage) boots through. There
+# is no APPIMAGETOOL_-prefixed variant -- setting one is silently ignored and
+# the build dies with "Cannot mount AppImage, please check your FUSE setup."
 EXTRA_ARGS=(--runtime-file "$RUNTIME" --no-appstream)
-if [ "${CI:-}" = "true" ] || ! command -v fusermount &>/dev/null; then
-    export APPIMAGETOOL_EXTRACT_AND_RUN=1
+if [ "${CI:-}" = "true" ] || ! "$APPIMAGETOOL" --version >/dev/null 2>&1; then
+    echo "==> FUSE unusable for appimagetool; falling back to extract-and-run"
+    export APPIMAGE_EXTRACT_AND_RUN=1
+fi
+
+# If it still cannot start, neither mounting nor extraction works -- fail here
+# with a clear message instead of midway through packaging.
+if ! "$APPIMAGETOOL" --version >/dev/null 2>&1; then
+    echo "ERROR: cannot run $APPIMAGETOOL (neither FUSE mount nor extract-and-run works)." >&2
+    exit 1
 fi
 
 # Validate AppStream metadata ourselves in offline mode. appimagetool's internal

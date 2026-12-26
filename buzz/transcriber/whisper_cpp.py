@@ -3,19 +3,52 @@ import os
 import re
 import sys
 import logging
+import shutil
 import subprocess
+import tempfile
 import json
 from typing import List, Optional
+from buzz import metadata_cache
 from buzz.assets import APP_BASE_DIR
 from buzz.transcriber.transcriber import Segment, Task, FileTranscriptionTask
 from buzz.transcriber.file_transcriber import app_env
 
 
 IS_VULKAN_SUPPORTED = False
+# Index of the first discrete GPU in Vulkan's physical device list, if any.
+# whisper-cli defaults to device 0, which on hybrid laptops is usually the
+# integrated GPU, so the discrete one is selected via GGML_VK_VISIBLE_DEVICES.
+DISCRETE_GPU_INDEX: Optional[int] = None
+
+
+def _create_vulkan_instance(vk):
+    """Create a Vulkan instance that lists physical devices in ggml-vulkan's order."""
+    # The loader can order physical devices differently for 1.0 and 1.1+ instances
+    # (e.g. discrete GPU first for 1.0, integrated first for 1.1+). ggml-vulkan creates
+    # its instance at the loader's highest version, so the same version is used here,
+    # otherwise the index would point at a different GPU in GGML_VK_VISIBLE_DEVICES.
+    app_info = vk.VkApplicationInfo(apiVersion=vk.vkEnumerateInstanceVersion())
+    return vk.vkCreateInstance(vk.VkInstanceCreateInfo(pApplicationInfo=app_info), None)
+
+
+def _find_discrete_gpu_index(vk, instance) -> Optional[int]:
+    """Index of the first discrete GPU in the instance's physical device list."""
+    for index, device in enumerate(vk.vkEnumeratePhysicalDevices(instance)):
+        properties = vk.vkGetPhysicalDeviceProperties(device)
+        if properties.deviceType == vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
+            logging.debug("Discrete Vulkan GPU %s: %s", index, properties.deviceName)
+            return index
+    return None
+
+
 try:
     import vulkan
 
-    instance = vulkan.vkCreateInstance(vulkan.VkInstanceCreateInfo(), None)
+    instance = _create_vulkan_instance(vulkan)
+    try:
+        DISCRETE_GPU_INDEX = _find_discrete_gpu_index(vulkan, instance)
+    except Exception as e:
+        logging.debug(f"Vulkan device enumeration error: {e}")
     vulkan.vkDestroyInstance(instance, None)
     vulkan_version = vulkan.vkEnumerateInstanceVersion()
     major = (vulkan_version >> 22) & 0x3FF
@@ -43,6 +76,32 @@ def get_whisper_cli_path() -> str:
         whisper_cli_path = os.path.join(APP_BASE_DIR, "buzz", "whisper_cpp", cli_executable)
 
     return whisper_cli_path
+
+
+def _is_cli_safe_path(path: str, encoding: Optional[str] = None) -> bool:
+    """Whether whisper-cli can open ``path`` when given it on the command line.
+
+    whisper-cli reads its arguments through a narrow ``main(argc, argv)``, so on
+    Windows they reach it in the system ANSI code page (e.g. cp932 on Japanese
+    Windows). Characters that code page can't represent are mangled and
+    whisper-cli exits with "input file not found" (return code 2).
+    """
+    if encoding is None:
+        if sys.platform != "win32":
+            return True
+        encoding = "mbcs"
+    try:
+        path.encode(encoding)
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _make_temp_path(suffix: str) -> str:
+    """Create an empty temp file with an ASCII name and return its path."""
+    fd, path = tempfile.mkstemp(prefix="buzz-", suffix=suffix)
+    os.close(fd)
+    return path
 
 
 def _make_offset_mapper(segment_data, vad_enabled):
@@ -129,7 +188,9 @@ class WhisperCpp:
     @staticmethod
     def _convert_to_wav(file_path: str) -> str:
         """Convert audio file to WAV format using ffmpeg."""
-        temp_file = file_path + ".wav"
+        # Use an ASCII temp name rather than one derived from file_path,
+        # so whisper-cli can open it on Windows (see _is_cli_safe_path).
+        temp_file = _make_temp_path(".wav")
         logging.info(f"Converting {file_path} to WAV format")
 
         ffmpeg_cmd = [
@@ -159,9 +220,36 @@ class WhisperCpp:
 
             return temp_file
         except subprocess.CalledProcessError as e:
+            WhisperCpp._cleanup_files(temp_file, None)
             raise Exception(f"Failed to convert audio file: {e.stderr.decode()}")
         except FileNotFoundError:
+            WhisperCpp._cleanup_files(temp_file, None)
             raise Exception("ffmpeg not found. Please install ffmpeg to process this audio format.")
+
+    @staticmethod
+    def _prepare_input(file_path: str, supported_formats: tuple) -> tuple:
+        """Return (path to give whisper-cli, temp file to clean up or None).
+
+        Formats whisper-cli can't read are converted to WAV. Readable files
+        whose path whisper-cli can't open are copied to an ASCII temp name.
+        """
+        file_ext = os.path.splitext(file_path)[1].lower()
+
+        if file_ext not in supported_formats:
+            temp_file = WhisperCpp._convert_to_wav(file_path)
+            return temp_file, temp_file
+
+        if not _is_cli_safe_path(file_path):
+            temp_file = _make_temp_path(file_ext)
+            logging.info(f"Copying {file_path} to {temp_file} for whisper-cli")
+            try:
+                shutil.copyfile(file_path, temp_file)
+            except Exception:
+                WhisperCpp._cleanup_files(temp_file, None)
+                raise
+            return temp_file, temp_file
+
+        return file_path, None
 
     @staticmethod
     def _build_command(task, file_to_process, language, vad_enabled) -> list:
@@ -196,8 +284,17 @@ class WhisperCpp:
         return cmd
 
     @staticmethod
-    def _run_whisper(cmd) -> int:
-        """Run whisper-cli subprocess and return the return code."""
+    def _whisper_env() -> dict:
+        """Environment for whisper-cli, steering ggml-vulkan to the discrete GPU."""
+        env = (app_env if sys.platform == "win32" else os.environ).copy()
+        if DISCRETE_GPU_INDEX is not None and "GGML_VK_VISIBLE_DEVICES" not in env:
+            env["GGML_VK_VISIBLE_DEVICES"] = str(DISCRETE_GPU_INDEX)
+        return env
+
+    @staticmethod
+    def _run_whisper(cmd) -> tuple:
+        """Run whisper-cli subprocess, returning (return code, tail of stderr)."""
+        env = WhisperCpp._whisper_env()
         if sys.platform == "win32":
             si = subprocess.STARTUPINFO()
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -210,7 +307,7 @@ class WhisperCpp:
                 encoding="utf-8",
                 errors="replace",
                 startupinfo=si,
-                env=app_env,
+                env=env,
                 creationflags=subprocess.CREATE_NO_WINDOW
             )
         else:
@@ -221,13 +318,17 @@ class WhisperCpp:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=env,
             )
 
+        stderr_tail = []
         for line in iter(process.stderr.readline, ''):
             sys.stderr.write(line)
+            stderr_tail.append(line)
+            del stderr_tail[:-20]
 
         process.wait()
-        return process.returncode
+        return process.returncode, "".join(stderr_tail)
 
     @staticmethod
     def _read_json_output(file_to_process: str) -> dict:
@@ -241,10 +342,23 @@ class WhisperCpp:
         """Parse word-level timings from whisper-cli JSON output."""
         segments = []
         transcription = result.get("transcription", [])
-        non_space_languages = {"zh", "ja", "th", "lo", "km", "my"}
+        non_space_languages = {"zh", "yue", "ja", "th", "lo", "km", "my"}
         is_non_space_language = language in non_space_languages
 
-        for segment_data in transcription:
+        # Filter out bogus / uncommitted chunk fragments superseded by a subsequent chunk
+        valid_transcription = []
+        for i, segment_data in enumerate(transcription):
+            start = int(segment_data.get("offsets", {}).get("from", 0))
+            end = int(segment_data.get("offsets", {}).get("to", 0))
+            if end <= start:
+                continue
+            if i + 1 < len(transcription):
+                next_start = int(transcription[i + 1].get("offsets", {}).get("from", 0))
+                if next_start <= start or (end - start <= 150 and start == next_start):
+                    continue
+            valid_transcription.append(segment_data)
+
+        for segment_data in valid_transcription:
             tokens = segment_data.get("tokens", [])
             map_offset = _make_offset_mapper(segment_data, vad_enabled)
 
@@ -314,7 +428,10 @@ class WhisperCpp:
                         word_buffer += token_bytes
                         word_end = token_end
 
-                _append_word(word_buffer, word_start, word_end, segments)
+                if not _append_word(word_buffer, word_start, word_end, segments):
+                    text = word_buffer.decode("utf-8", errors="replace").rstrip("\ufffd").strip()
+                    if text:
+                        segments.append(Segment(start=word_start, end=word_end, text=text, translation=""))
 
         return segments
 
@@ -328,17 +445,36 @@ class WhisperCpp:
             try:
                 segment_text = segment_text_latin1.encode("latin-1").decode("utf-8").strip()
             except (UnicodeDecodeError, UnicodeEncodeError):
-                segment_text = segment_text_latin1.strip()
+                try:
+                    raw_bytes = segment_text_latin1.encode("latin-1", errors="replace")
+                    segment_text = raw_bytes.decode("utf-8", errors="replace").rstrip("\ufffd").strip()
+                except Exception:
+                    segment_text = segment_text_latin1.strip()
+
+            start = int(segment_data.get("offsets", {}).get("from", 0))
+            end = int(segment_data.get("offsets", {}).get("to", 0))
+
+            if not segment_text or end <= start:
+                continue
 
             segments.append(
                 Segment(
-                    start=int(segment_data.get("offsets", {}).get("from", 0)),
-                    end=int(segment_data.get("offsets", {}).get("to", 0)),
+                    start=start,
+                    end=end,
                     text=segment_text,
                     translation=""
                 )
             )
-        return segments
+
+        # Filter out superseded / aborted chunk fragments
+        filtered_segments: List[Segment] = []
+        for i, seg in enumerate(segments):
+            if i + 1 < len(segments):
+                next_seg = segments[i + 1]
+                if next_seg.start <= seg.start or (seg.end - seg.start <= 150 and seg.start == next_seg.start):
+                    continue
+            filtered_segments.append(seg)
+        return filtered_segments
 
     @staticmethod
     def _cleanup_files(temp_file, json_output_path):
@@ -364,15 +500,9 @@ class WhisperCpp:
             else "auto"
         )
 
-        supported_formats = ('.mp3', '.wav', '.flac')
-        file_ext = os.path.splitext(task.file_path)[1].lower()
-
-        temp_file = None
-        file_to_process = task.file_path
-
-        if file_ext not in supported_formats:
-            temp_file = WhisperCpp._convert_to_wav(task.file_path)
-            file_to_process = temp_file
+        file_to_process, temp_file = WhisperCpp._prepare_input(
+            task.file_path, ('.mp3', '.wav', '.flac')
+        )
 
         vad_model_path = os.path.join(
             os.path.dirname(get_whisper_cli_path()), "ggml-silero-v6.2.0.bin"
@@ -380,17 +510,31 @@ class WhisperCpp:
         vad_enabled = os.path.exists(vad_model_path)
 
         cmd = WhisperCpp._build_command(task, file_to_process, language, vad_enabled)
-        return_code = WhisperCpp._run_whisper(cmd)
+        return_code, stderr_tail = WhisperCpp._run_whisper(cmd)
 
         if return_code != 0:
             WhisperCpp._cleanup_files(temp_file, None)
-            raise Exception(f"whisper-cli failed with return code {return_code}")
+            message = f"whisper-cli failed with return code {return_code}"
+            if stderr_tail.strip():
+                message = f"{message}\n{stderr_tail.strip()}"
+            raise Exception(message)
 
         try:
             result = WhisperCpp._read_json_output(file_to_process)
+            # Keep the full output, with token probabilities, for plugins
+            metadata_cache.save_metadata_file(
+                task.uid, metadata_cache.WHISPER_CPP, f"{file_to_process}.json"
+            )
             if task.transcription_options.word_level_timings:
+                parse_language = language
+                if task.transcription_options.task == Task.TRANSLATE:
+                    # Translated output is English, while whisper-cli still
+                    # reports the source language in result.language
+                    parse_language = "en"
+                elif language == "auto":
+                    parse_language = result.get("result", {}).get("language", language)
                 segments = WhisperCpp._parse_word_level_timings(
-                    result, language, vad_enabled
+                    result, parse_language, vad_enabled
                 )
             else:
                 segments = WhisperCpp._parse_segment_timings(result)
@@ -412,46 +556,9 @@ class WhisperCpp:
 
         # whisper-cli reads flac, mp3, ogg and wav directly. Convert anything
         # else to WAV first, mirroring transcribe().
-        supported_formats = ('.mp3', '.wav', '.flac', '.ogg')
-        file_ext = os.path.splitext(file_path)[1].lower()
-
-        temp_file = None
-        file_to_process = file_path
-
-        if file_ext not in supported_formats:
-            temp_file = file_path + ".wav"
-            logging.info(f"Converting {file_path} to WAV format for language detection")
-
-            ffmpeg_cmd = [
-                "ffmpeg",
-                "-i", file_path,
-                "-ar", "16000",
-                "-ac", "1",
-                "-y",
-                temp_file,
-            ]
-
-            try:
-                if sys.platform == "win32":
-                    si = subprocess.STARTUPINFO()
-                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                    si.wShowWindow = subprocess.SW_HIDE
-                    subprocess.run(
-                        ffmpeg_cmd,
-                        capture_output=True,
-                        startupinfo=si,
-                        env=app_env,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                        check=True,
-                    )
-                else:
-                    subprocess.run(ffmpeg_cmd, capture_output=True, check=True)
-
-                file_to_process = temp_file
-            except subprocess.CalledProcessError as e:
-                raise Exception(f"Failed to convert audio file: {e.stderr.decode()}")
-            except FileNotFoundError:
-                raise Exception("ffmpeg not found. Please install ffmpeg to process this audio format.")
+        file_to_process, temp_file = WhisperCpp._prepare_input(
+            file_path, ('.mp3', '.wav', '.flac', '.ogg')
+        )
 
         cmd = [
             whisper_cli_path,
@@ -467,6 +574,7 @@ class WhisperCpp:
 
         print(f"Running Whisper CLI language detection: {' '.join(cmd)}")
 
+        env = WhisperCpp._whisper_env()
         try:
             if sys.platform == "win32":
                 si = subprocess.STARTUPINFO()
@@ -479,7 +587,7 @@ class WhisperCpp:
                     encoding="utf-8",
                     errors="replace",
                     startupinfo=si,
-                    env=app_env,
+                    env=env,
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
             else:
@@ -489,6 +597,7 @@ class WhisperCpp:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
+                    env=env,
                 )
 
             # whisper-cli writes the detection line to stderr, e.g.:

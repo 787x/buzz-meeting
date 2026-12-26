@@ -1,6 +1,6 @@
 import platform
 import webbrowser
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtGui import QAction, QKeySequence
@@ -12,9 +12,9 @@ from buzz.settings.shortcut import Shortcut
 from buzz.settings.shortcuts import Shortcuts
 from buzz.widgets.about_dialog import AboutDialog
 from buzz.widgets.preferences_dialog.models.preferences import Preferences
-from buzz.widgets.preferences_dialog.preferences_dialog import (
-    PreferencesDialog,
-)
+
+if TYPE_CHECKING:
+    from buzz.widgets.preferences_dialog.preferences_dialog import PreferencesDialog
 
 
 class MenuBar(QMenuBar):
@@ -23,10 +23,11 @@ class MenuBar(QMenuBar):
     import_folder_action_triggered = pyqtSignal()
     meetings_action_triggered = pyqtSignal()
     new_meeting_action_triggered = pyqtSignal()
+    quit_action_triggered = pyqtSignal()
     shortcuts_changed = pyqtSignal()
     openai_api_key_changed = pyqtSignal(str)
     preferences_changed = pyqtSignal(Preferences)
-    preferences_dialog: Optional[PreferencesDialog] = None
+    preferences_dialog: Optional["PreferencesDialog"] = None
 
     def __init__(
         self,
@@ -54,6 +55,10 @@ class MenuBar(QMenuBar):
         self.meetings_action.triggered.connect(self.meetings_action_triggered)
         self.new_meeting_action = QAction(_("New Meeting"), self)
         self.new_meeting_action.triggered.connect(self.new_meeting_action_triggered)
+        self.quit_action = QAction(_("Quit"), self)
+        self.quit_action.setShortcut(QKeySequence.StandardKey.Quit)
+        self.quit_action.setMenuRole(QAction.MenuRole.QuitRole)
+        self.quit_action.triggered.connect(self.quit_action_triggered)
 
         about_label = _("About")
         about_action = QAction(f"{about_label} {APP_NAME}", self)
@@ -78,6 +83,8 @@ class MenuBar(QMenuBar):
         file_menu.addAction(self.import_action)
         file_menu.addAction(self.import_url_action)
         file_menu.addAction(self.import_folder_action)
+        file_menu.addSeparator()
+        file_menu.addAction(self.quit_action)
 
         view_menu = self.addMenu(_("View"))
         view_menu.addAction(self.meetings_action)
@@ -96,6 +103,9 @@ class MenuBar(QMenuBar):
         about_dialog.open()
 
     def on_preferences_action_triggered(self):
+        # Imported on demand: the dialog pulls in openai, which slows app startup.
+        from buzz.widgets.preferences_dialog.preferences_dialog import PreferencesDialog
+
         preferences_dialog = PreferencesDialog(
             shortcuts=self.shortcuts,
             preferences=self.preferences,

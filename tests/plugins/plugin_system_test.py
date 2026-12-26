@@ -230,6 +230,130 @@ def test_enable_and_order(qtbot, isolated_plugins, transcription_service, plugin
         manager.remove(pid)
 
 
+DEPS_PLUGIN = (
+    VALID_PLUGIN.replace('"my_plugin"', '"deps_plugin"')
+    .replace("MyPlugin", "DepsPlugin")
+    .replace('name="My Plugin",', 'name="Deps", pip_dependencies=["somepkg>=1"],')
+)
+
+
+@pytest.fixture()
+def pip_calls(monkeypatch):
+    """Record pip installs instead of running them; set .fail to make them raise."""
+    from buzz import pip_utils
+
+    class _Recorder(list):
+        fail = False
+
+    calls = _Recorder()
+
+    def _fake_pip_install(packages, extra_args=None, progress_callback=None):
+        calls.append(list(packages))
+        if calls.fail:
+            raise RuntimeError("pip install failed with exit code 1")
+
+    monkeypatch.setattr(pip_utils, "pip_install", _fake_pip_install)
+    return calls
+
+
+def test_disabled_plugin_deps_not_installed_on_startup(
+    qtbot, isolated_plugins, transcription_service, plugin_settings, pip_calls
+):
+    plugins_dir, _deps, _secrets = isolated_plugins
+    _write_plugin(str(plugins_dir / "deps_plugin"), source=DEPS_PLUGIN)
+
+    manager = PluginManager(transcription_service, plugin_settings)
+    manager.initialize()
+
+    assert "deps_plugin" in manager.plugins
+    assert pip_calls == []
+    assert manager.needs_dependency_install("deps_plugin") is True
+
+
+def test_enabling_plugin_installs_deps_once(
+    qtbot, isolated_plugins, transcription_service, plugin_settings, pip_calls
+):
+    plugins_dir, _deps, _secrets = isolated_plugins
+    _write_plugin(str(plugins_dir / "deps_plugin"), source=DEPS_PLUGIN)
+
+    manager = PluginManager(transcription_service, plugin_settings)
+    manager.initialize()
+    manager.set_enabled("deps_plugin", True)
+
+    assert pip_calls == [["somepkg>=1"]]
+    assert manager.is_enabled("deps_plugin")
+    assert manager.needs_dependency_install("deps_plugin") is False
+
+    # Next launch: already installed, so no pip run.
+    restarted = PluginManager(transcription_service, plugin_settings)
+    restarted.initialize()
+    assert pip_calls == [["somepkg>=1"]]
+    assert restarted.is_enabled("deps_plugin")
+
+
+def test_enabling_plugin_with_failing_deps_keeps_it_disabled(
+    qtbot, isolated_plugins, transcription_service, plugin_settings, pip_calls
+):
+    plugins_dir, _deps, _secrets = isolated_plugins
+    _write_plugin(str(plugins_dir / "deps_plugin"), source=DEPS_PLUGIN)
+
+    manager = PluginManager(transcription_service, plugin_settings)
+    manager.initialize()
+    pip_calls.fail = True
+
+    with pytest.raises(RuntimeError):
+        manager.set_enabled("deps_plugin", True)
+    assert not manager.is_enabled("deps_plugin")
+
+
+def test_enabled_plugin_with_failing_deps_is_disabled_on_startup(
+    qtbot, isolated_plugins, transcription_service, plugin_settings, pip_calls
+):
+    plugins_dir, _deps, _secrets = isolated_plugins
+    _write_plugin(str(plugins_dir / "deps_plugin"), source=DEPS_PLUGIN)
+
+    # Enabled by an earlier version, but its deps are not installed for this one.
+    plugin_settings.settings.setValue("plugins/enabled/deps_plugin", True)
+    pip_calls.fail = True
+
+    manager = PluginManager(transcription_service, plugin_settings)
+    manager.initialize()
+    assert pip_calls == [["somepkg>=1"]]
+    assert not manager.is_enabled("deps_plugin")
+
+    # Not retried on the next launch.
+    restarted = PluginManager(transcription_service, plugin_settings)
+    restarted.initialize()
+    assert pip_calls == [["somepkg>=1"]]
+    assert not restarted.is_enabled("deps_plugin")
+
+
+def test_retired_bundled_plugin_is_removed(
+    qtbot, isolated_plugins, transcription_service, plugin_settings, pip_calls
+):
+    plugins_dir, _deps, _secrets = isolated_plugins
+    retired = DEPS_PLUGIN.replace('"deps_plugin"', '"deep_filter_net"')
+    _write_plugin(str(plugins_dir / "deep_filter_net"), source=retired)
+    _write_plugin(str(plugins_dir / "a"))
+
+    qsettings = plugin_settings.settings
+    qsettings.setValue("plugins/enabled/deep_filter_net", True)
+    qsettings.setValue("plugins/order", ["deep_filter_net"])
+    qsettings.setValue("plugins/config/deep_filter_net/keep_denoised_file", True)
+
+    manager = PluginManager(transcription_service, plugin_settings)
+    manager.initialize()
+
+    assert not (plugins_dir / "deep_filter_net").exists()
+    assert "deep_filter_net" not in manager.plugins
+    assert "deep_filter_net" not in manager.order
+    assert "deep_filter_net" not in manager.enabled
+    assert pip_calls == []
+    assert qsettings.value("plugins/config/deep_filter_net/keep_denoised_file") is None
+    # Other cached plugins are untouched.
+    assert "my_plugin" in manager.plugins
+
+
 def test_ai_summary_on_complete_writes_notes(monkeypatch):
     from buzz.plugins.ai_summary import plugin as ai_summary
     from buzz.plugins.base import PluginContext
@@ -397,6 +521,58 @@ def test_transcript_resizer_regroups_with_word_timings(tmp_path, monkeypatch):
     assert captured["segs"][0].end == 2000  # 2.0s * 100
 
 
+def test_transcript_resizer_keeps_millisecond_timestamps(tmp_path, monkeypatch):
+    from buzz.plugins.transcript_resizer import plugin as resizer
+    from buzz.plugins.base import PluginContext
+    import logging
+
+    audio = tmp_path / "a.wav"
+    audio.write_bytes(b"")
+
+    captured = {}
+
+    class _Service:
+        def get_transcription_segments(self, transcription_id):
+            return []
+
+        def replace_transcription_segments(self, tid, segs):
+            captured["segs"] = segs
+
+    class _Options:
+        word_level_timings = True
+        language = "en"
+
+    class _Task:
+        transcription_options = _Options()
+        file_path = str(audio)
+        original_file_path = str(audio)
+
+    import buzz.whisper_audio as wa
+    monkeypatch.setattr(wa, "load_audio", lambda path: b"audio")
+
+    class _ResSeg:
+        def __init__(self, start, end, text):
+            self.start = start
+            self.end = end
+            self.text = text
+
+    class _Result:
+        # 2010 ms and 4020 ms after the plugin's own / 1000
+        segments = [_ResSeg(2.01, 4.02, "Hello.")]
+
+    import stable_whisper
+    monkeypatch.setattr(stable_whisper, "transcribe_any", lambda func, **kw: _Result())
+
+    ctx = PluginContext(
+        config={}, transcription_service=_Service(), settings=None,
+        logger=logging.getLogger("test"),
+    )
+    resizer.TranscriptResizerPlugin().on_complete("tid", _Task(), [], ctx)
+
+    assert captured["segs"][0].start == 2010
+    assert captured["segs"][0].end == 4020
+
+
 def test_export_docx_loads():
     from buzz.plugins.loader import load_plugin_from_dir
 
@@ -522,6 +698,46 @@ def test_plugins_dialog_builds_and_wraps(qtbot):
     assert dialog.list_widget.count() == 1
     # Default size is ~50% wider than the original 560px.
     assert dialog.width() >= 800
+
+
+def test_plugins_dialog_unchecks_plugin_when_enable_fails(qtbot, monkeypatch):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QMessageBox
+    from buzz.widgets.plugins_dialog.plugins_dialog import PluginsDialog
+    from buzz.plugins.base import PluginMetadata
+
+    class _FakePlugin:
+        metadata = PluginMetadata(id="demo", name="Demo Plugin")
+
+    class _FakeManager:
+        order = ["demo"]
+        enabled = False
+
+        def all_plugins_in_order(self):
+            return [_FakePlugin()]
+
+        def is_enabled(self, _pid):
+            return self.enabled
+
+        def needs_dependency_install(self, _pid):
+            return True
+
+        def set_enabled(self, _pid, _enabled):
+            raise RuntimeError("pip install failed")
+
+    warnings = []
+    monkeypatch.setattr(
+        QMessageBox, "warning", lambda *args, **kwargs: warnings.append(args)
+    )
+
+    dialog = PluginsDialog(_FakeManager())
+    qtbot.addWidget(dialog)
+
+    dialog.list_widget.item(0).setCheckState(Qt.CheckState.Checked)
+
+    qtbot.waitUntil(lambda: len(warnings) == 1, timeout=5000)
+    assert dialog.list_widget.item(0).checkState() == Qt.CheckState.Unchecked
+    assert dialog._progress is None
 
 
 def test_plugin_gettext_translates(tmp_path, monkeypatch):
@@ -768,6 +984,54 @@ def test_before_and_after_hooks(qtbot, isolated_plugins, transcription_service, 
     manager.remove("my_plugin")
 
 
+VIEWER_CLOSED_PLUGIN = textwrap.dedent(
+    """
+    from buzz.plugins.base import BuzzPlugin, PluginMetadata
+
+    CALLS = []
+
+    class ViewerClosedPlugin(BuzzPlugin):
+        metadata = PluginMetadata(id="viewer_closed_plugin", name="Viewer closed")
+
+        def on_viewer_closed(self, transcription, modified, context):
+            CALLS.append((transcription, modified))
+            raise RuntimeError("plugin bug")
+    """
+)
+
+
+def test_on_viewer_closed_hook(qtbot, isolated_plugins, transcription_service, plugin_settings):
+    plugins_dir, _deps, _secrets = isolated_plugins
+    _write_plugin(str(plugins_dir / "viewer_closed_plugin"), VIEWER_CLOSED_PLUGIN)
+    # A plugin without the hook is not affected
+    _write_plugin(str(plugins_dir / "my_plugin"))
+
+    manager = PluginManager(transcription_service, plugin_settings)
+    manager.initialize()
+    plugin = manager.plugins["viewer_closed_plugin"]
+    calls = __import__(type(plugin).__module__, fromlist=["CALLS"]).CALLS
+
+    transcription = object()
+    # Not enabled
+    manager.run_on_viewer_closed(transcription, True)
+    assert calls == []
+
+    manager.set_enabled("viewer_closed_plugin", True)
+    manager.set_enabled("my_plugin", True)
+    # The plugin's exception is logged, not raised
+    manager.run_on_viewer_closed(transcription, True)
+    assert calls == [(transcription, True)]
+
+    manager.remove("viewer_closed_plugin")
+    manager.remove("my_plugin")
+
+
+def test_base_on_viewer_closed_is_a_no_op():
+    from buzz.plugins.base import BuzzPlugin
+
+    assert BuzzPlugin().on_viewer_closed(object(), True, None) is None
+
+
 # ---------------------------------------------------------------------------
 # skip_already_transcribed plugin tests
 # ---------------------------------------------------------------------------
@@ -781,7 +1045,7 @@ def _sat_context(config=None, db_records=None):
     import logging
     from buzz.plugins.base import PluginContext
 
-    # db_records: {filename: [db_segment, ...]} where db_segment has .start_time/.end_time/.text
+    # db_records: {filename or url: [db_segment, ...]} where db_segment has .start_time/.end_time/.text
     records = db_records or {}
 
     class _DBSeg:
@@ -793,6 +1057,9 @@ def _sat_context(config=None, db_records=None):
     class _Service:
         def find_completed_transcription_by_filename(self, filename):
             return filename if filename in records else None
+
+        def find_completed_transcription_by_url(self, url):
+            return url if url in records else None
 
         def get_transcription_segments(self, tid):
             return records.get(tid, [])
@@ -829,6 +1096,83 @@ def test_sat_returns_none_when_no_files_and_db_disabled(tmp_path):
     ctx = _sat_context(config={"check_result_files": True, "check_database": False})
     result = plugin.check_skip(_SatTask(file_path=str(audio)), ctx)
     assert result is None
+
+
+def _sat_url_task(tmp_path, url="https://www.youtube.com/watch?v=abc123"):
+    from buzz.transcriber.transcriber import FileTranscriptionTask
+
+    audio = tmp_path / "audio.wav"
+    audio.write_bytes(b"")
+    task = _SatTask(file_path=str(audio))
+    task.source = FileTranscriptionTask.Source.URL_IMPORT
+    task.url = url
+    return task
+
+
+def test_sat_ignores_result_files_for_url_imports(tmp_path):
+    plugin = _sat_plugin()
+    task = _sat_url_task(tmp_path)
+    (tmp_path / "audio (transcribed on 01-Jan-2024 12-00-00).txt").write_text(
+        "Unrelated.", encoding="utf-8"
+    )
+
+    ctx = _sat_context(config={"check_result_files": True, "check_database": True})
+    assert plugin.check_skip(task, ctx) is None
+
+
+def test_sat_skips_url_import_on_db_record_with_same_url(tmp_path):
+    plugin = _sat_plugin()
+    task = _sat_url_task(tmp_path)
+
+    class _DBSeg:
+        text = "From URL."
+        start_time = 0
+        end_time = 1500
+
+    ctx = _sat_context(
+        config={"check_result_files": False, "check_database": True},
+        db_records={
+            "audio.wav": [_DBSeg()],
+            "https://www.youtube.com/watch?v=abc123": [_DBSeg()],
+        },
+    )
+    result = plugin.check_skip(task, ctx)
+    assert result is not None
+    assert len(result) == 1
+    assert result[0].text == "From URL."
+    assert result[0].end == 1500
+
+
+def test_sat_url_import_ignores_db_record_matching_only_filename(tmp_path):
+    plugin = _sat_plugin()
+    task = _sat_url_task(tmp_path)
+
+    class _DBSeg:
+        text = "Unrelated."
+        start_time = 0
+        end_time = 1000
+
+    ctx = _sat_context(
+        config={"check_result_files": False, "check_database": True},
+        db_records={"audio.wav": [_DBSeg()]},
+    )
+    assert plugin.check_skip(task, ctx) is None
+
+
+def test_sat_url_import_skips_db_check_when_disabled(tmp_path):
+    plugin = _sat_plugin()
+    task = _sat_url_task(tmp_path)
+
+    class _DBSeg:
+        text = "From URL."
+        start_time = 0
+        end_time = 1000
+
+    ctx = _sat_context(
+        config={"check_result_files": True, "check_database": False},
+        db_records={"https://www.youtube.com/watch?v=abc123": [_DBSeg()]},
+    )
+    assert plugin.check_skip(task, ctx) is None
 
 
 def test_sat_skips_on_txt_file(tmp_path):
@@ -889,6 +1233,148 @@ def test_sat_skips_on_vtt_file(tmp_path):
     assert result[0].start == 500
     assert result[1].text == "Second line."
     assert result[1].start == 3000
+
+
+def test_sat_reads_vtt_timestamps_without_hours(tmp_path):
+    audio = tmp_path / "talk.wav"
+    audio.touch()
+    audio.with_suffix(".vtt").write_text(
+        "WEBVTT\n\n"
+        "00:00.000 --> 00:12.480\nFirst line.\n\n"
+        "59:59.500 --> 01:00:01.000\nSecond line.\n",
+        encoding="utf-8",
+    )
+
+    result = _sat_plugin().check_skip(_SatTask(str(audio)), _sat_context())
+    assert result == [
+        Segment(0, 12480, "First line."),
+        Segment(3599500, 3601000, "Second line."),
+    ]
+
+
+def test_sat_keeps_millisecond_timestamps_from_result_files(tmp_path):
+    plugin = _sat_plugin()
+    # 1.001 s, 2.01 s and 4.02 s are not exact in binary floating point, so
+    # int(seconds * 1000) would read them as 1000, 2009 and 4019 ms
+    srt_audio = tmp_path / "lecture.mp3"
+    srt_audio.write_bytes(b"")
+    (tmp_path / "lecture (transcribed on 01-Jan-2024 12-00-00).srt").write_text(
+        "1\n00:00:02,010 --> 00:00:04,020\nHello there.\n\n",
+        encoding="utf-8",
+    )
+    vtt_audio = tmp_path / "talk.mp3"
+    vtt_audio.write_bytes(b"")
+    (tmp_path / "talk (transcribed on 01-Jan-2024 12-00-00).vtt").write_text(
+        "WEBVTT\n\n00:00:01.001 --> 00:00:04.020\nFirst line.\n\n",
+        encoding="utf-8",
+    )
+
+    ctx = _sat_context(config={"check_result_files": True, "check_database": False})
+    srt_result = plugin.check_skip(_SatTask(file_path=str(srt_audio)), ctx)
+    assert (srt_result[0].start, srt_result[0].end) == (2010, 4020)
+    vtt_result = plugin.check_skip(_SatTask(file_path=str(vtt_audio)), ctx)
+    assert (vtt_result[0].start, vtt_result[0].end) == (1001, 4020)
+
+
+def test_sat_skips_on_srt_file_with_brackets_in_name(tmp_path):
+    plugin = _sat_plugin()
+    audio = tmp_path / "Interview [Part 1].mp3"
+    audio.write_bytes(b"")
+    srt = tmp_path / "Interview [Part 1] (transcribed on 01-Jan-2024 12-00-00).srt"
+    srt.write_text(
+        "1\n00:00:01,000 --> 00:00:03,500\nHello there.\n\n",
+        encoding="utf-8",
+    )
+
+    ctx = _sat_context(config={"check_result_files": True, "check_database": False})
+    result = plugin.check_skip(_SatTask(file_path=str(audio)), ctx)
+    assert result is not None
+    assert result[0].text == "Hello there."
+
+
+@pytest.mark.parametrize(
+    "stem",
+    [
+        "plain",
+        "Interview [Part 1]",
+        "[2024] Talk",
+        "Interview (Part 1)",
+        "(2024) Talk",
+        "what?",
+        "a*b",
+        "Episode 3: Pilot",
+        'say "hi"',
+        "ends.",
+        "ends ",
+        "con",
+        "talk_speech",
+    ],
+)
+def test_sat_finds_result_file_written_by_get_output_file_path(tmp_path, stem):
+    from buzz.model_loader import TranscriptionModel
+    from buzz.transcriber.transcriber import (
+        OutputFormat,
+        Task,
+        get_output_file_path,
+    )
+
+    # The media file itself is not needed, so names invalid on Windows still work
+    audio = tmp_path / f"{stem}.mp3"
+    srt = get_output_file_path(
+        str(audio),
+        Task.TRANSCRIBE,
+        None,
+        TranscriptionModel(),
+        OutputFormat.SRT,
+        export_file_name_template="{{ input_file_name }} ({{ task }}d on {{ date_time }})",
+    )
+    with open(srt, "w", encoding="utf-8") as f:
+        f.write("1\n00:00:01,000 --> 00:00:03,500\nHello there.\n\n")
+
+    plugin = _sat_plugin()
+    ctx = _sat_context(config={"check_result_files": True, "check_database": False})
+    result = plugin.check_skip(_SatTask(file_path=str(audio)), ctx)
+    assert result is not None
+    assert result[0].text == "Hello there."
+
+
+@pytest.mark.parametrize("other_stem", ["episode10", "episode1 extended", "episode1-b"])
+def test_sat_ignores_result_file_of_another_media_file(tmp_path, other_stem):
+    from buzz.model_loader import TranscriptionModel
+    from buzz.transcriber.transcriber import (
+        OutputFormat,
+        Task,
+        get_output_file_path,
+    )
+
+    srt = get_output_file_path(
+        str(tmp_path / f"{other_stem}.mp3"),
+        Task.TRANSCRIBE,
+        None,
+        TranscriptionModel(),
+        OutputFormat.SRT,
+    )
+    with open(srt, "w", encoding="utf-8") as f:
+        f.write("1\n00:00:01,000 --> 00:00:03,500\nHello there.\n\n")
+
+    audio = tmp_path / "episode1.mp3"
+    audio.write_bytes(b"")
+
+    plugin = _sat_plugin()
+    ctx = _sat_context(config={"check_result_files": True, "check_database": False})
+    assert plugin.check_skip(_SatTask(file_path=str(audio)), ctx) is None
+
+
+def test_sat_skips_on_result_file_named_like_media_file(tmp_path):
+    plugin = _sat_plugin()
+    audio = tmp_path / "episode1.mp3"
+    audio.write_bytes(b"")
+    (tmp_path / "episode1.txt").write_text("Hello world.", encoding="utf-8")
+
+    ctx = _sat_context(config={"check_result_files": True, "check_database": False})
+    result = plugin.check_skip(_SatTask(file_path=str(audio)), ctx)
+    assert result is not None
+    assert result[0].text == "Hello world."
 
 
 def test_sat_returns_none_when_result_files_disabled(tmp_path):
@@ -1006,117 +1492,3 @@ def test_sat_run_check_skip_integration(qtbot, isolated_plugins, transcription_s
     assert segments[0].text == "Existing transcript."
 
     manager.remove("skip_already_transcribed")
-
-
-# ---------------------------------------------------------------------------
-# DeepFilterNet plugin tests
-# ---------------------------------------------------------------------------
-
-def _dfn_plugin():
-    from buzz.plugins.loader import load_plugin_from_dir
-    return load_plugin_from_dir("buzz/plugins/deep_filter_net")
-
-
-def _dfn_context(config=None):
-    import logging
-    from buzz.plugins.base import PluginContext
-    return PluginContext(
-        config=config or {},
-        transcription_service=None,
-        settings=None,
-        logger=logging.getLogger("test"),
-    )
-
-
-class _DfnTask:
-    def __init__(self, file_path="/tmp/audio.mp3"):
-        self.file_path = file_path
-        self.original_file_path = file_path
-
-
-def test_deep_filter_net_loads():
-    plugin = _dfn_plugin()
-    assert plugin.metadata.id == "deep_filter_net"
-    keys = [f.key for f in plugin.metadata.config_fields]
-    assert "keep_denoised_file" in keys
-
-
-def test_deep_filter_net_before_transcription_creates_denoised_file(tmp_path):
-    plugin = _dfn_plugin()
-    audio = tmp_path / "audio.mp3"
-    audio.write_bytes(b"")
-
-    import sys
-    from unittest.mock import MagicMock, patch
-
-    mock_audio_tensor = MagicMock()
-    mock_sr = MagicMock()
-    mock_model = MagicMock()
-    mock_df_state = MagicMock()
-    mock_df_state.sr.return_value = mock_sr
-    mock_enhanced = MagicMock()
-
-    df_module = MagicMock()
-    df_module.init_df.return_value = (mock_model, mock_df_state, None)
-    df_module.load_audio.return_value = (mock_audio_tensor, mock_sr)
-    df_module.enhance.return_value = mock_enhanced
-
-    with patch.dict(sys.modules, {"df": MagicMock(), "df.enhance": df_module}):
-        task = _DfnTask(file_path=str(audio))
-        result = plugin.before_transcription(task, _dfn_context())
-
-    expected = str(tmp_path / "audio_DeepFilterNet3.wav")
-    assert result == expected
-    df_module.init_df.assert_called_once()
-    df_module.load_audio.assert_called_once_with(str(audio), sr=mock_sr)
-    df_module.enhance.assert_called_once_with(mock_model, mock_df_state, mock_audio_tensor)
-    df_module.save_audio.assert_called_once_with(expected, mock_enhanced, mock_sr)
-
-
-def test_deep_filter_net_returns_none_on_error():
-    plugin = _dfn_plugin()
-
-    import sys
-    from unittest.mock import MagicMock, patch
-
-    df_module = MagicMock()
-    df_module.init_df.side_effect = RuntimeError("model not found")
-
-    with patch.dict(sys.modules, {"df": MagicMock(), "df.enhance": df_module}):
-        task = _DfnTask(file_path="/tmp/audio.mp3")
-        result = plugin.before_transcription(task, _dfn_context())
-
-    assert result is None
-
-
-def test_deep_filter_net_deletes_file_when_keep_false(tmp_path):
-    plugin = _dfn_plugin()
-    denoised = tmp_path / "audio_DeepFilterNet3.wav"
-    denoised.write_bytes(b"")
-
-    task = _DfnTask(file_path=str(denoised))
-    plugin.on_complete(None, task, [], _dfn_context(config={"keep_denoised_file": False}))
-
-    assert not denoised.exists()
-
-
-def test_deep_filter_net_keeps_file_when_keep_true(tmp_path):
-    plugin = _dfn_plugin()
-    denoised = tmp_path / "audio_DeepFilterNet3.wav"
-    denoised.write_bytes(b"")
-
-    task = _DfnTask(file_path=str(denoised))
-    plugin.on_complete(None, task, [], _dfn_context(config={"keep_denoised_file": True}))
-
-    assert denoised.exists()
-
-
-def test_deep_filter_net_does_not_delete_non_dfn_file(tmp_path):
-    plugin = _dfn_plugin()
-    audio = tmp_path / "audio.mp3"
-    audio.write_bytes(b"")
-
-    task = _DfnTask(file_path=str(audio))
-    plugin.on_complete(None, task, [], _dfn_context(config={"keep_denoised_file": False}))
-
-    assert audio.exists()

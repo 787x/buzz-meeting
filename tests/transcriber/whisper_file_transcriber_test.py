@@ -12,7 +12,7 @@ from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 from typing import List
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import psutil
 import pytest
@@ -21,6 +21,7 @@ from PyQt6.QtCore import QObject, QThread, Qt, pyqtSlot
 from PyQt6.QtWidgets import QApplication
 from pytestqt.qtbot import QtBot
 
+from buzz import metadata_cache
 from buzz.model_loader import TranscriptionModel, ModelType, WhisperModelSize
 from buzz.transcriber.transcriber import (
     OutputFormat,
@@ -40,6 +41,8 @@ from buzz.transcriber.whisper_file_transcriber import (
 )
 from tests.audio import test_audio_path
 from tests.model_loader import get_model_path
+
+MODULE = "buzz.transcriber.whisper_file_transcriber"
 
 
 class _LocalArtifactWhisperFileTranscriber(WhisperFileTranscriber):
@@ -197,7 +200,8 @@ def _lifecycle_case(monkeypatch, **process_options):
         return handles
 
     monkeypatch.setattr(module, "wait", wait_for_exit)
-    monkeypatch.setattr(module.torch.cuda, "is_available", lambda: False)
+    import torch
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(
         module,
         "terminate_child_processes",
@@ -321,7 +325,7 @@ class TestStartupCancellation:
             transcriber.stop()
             worker.join(timeout=10)
             assert not worker.is_alive()
-            assert str(outcome.get("error")) == "Unknown error"
+            assert str(outcome.get("error")) == "Transcription was canceled"
             assert process.timeline.count("terminate") == 1
             assert process.timeline.count("terminate-descendants") == 1
             assert process.timeline.count("join") == 1
@@ -412,9 +416,7 @@ class TestStartupCancellation:
             assert process.timeline.count("join") == 1
             assert all(pipe.closed and pipe.close_calls == 1 for pipe in pipes)
             assert transcriber._cleanup_done.is_set()
-            assert str(outcome.get("error")) == (
-                "Transcription was canceled" if during_start else "Unknown error"
-            )
+            assert str(outcome.get("error")) == "Transcription was canceled"
         finally:
             release_cleanup.set()
             _release_lifecycle(worker, process, pipes)
@@ -548,7 +550,7 @@ class TestStartupCancellation:
             worker.join(timeout=5)
             assert not worker.is_alive()
             if cancel:
-                assert str(outcome.get("error")) == "Unknown error"
+                assert str(outcome.get("error")) == "Transcription was canceled"
             else:
                 assert outcome == {"result": []}
             assert process.reaped
@@ -587,7 +589,7 @@ class TestStartupCancellation:
             assert process.reaped and not process.is_alive()
             assert transcriber._cleanup_error is None
             assert all(pipe.closed and pipe.close_calls == 1 for pipe in pipes)
-            assert str(outcome.get("error")) == "Unknown error"
+            assert str(outcome.get("error")) == "Transcription was canceled"
         finally:
             _release_lifecycle(worker, process, pipes)
 
@@ -682,7 +684,7 @@ class TestStartupCancellation:
             release_finalization.set()
             worker.join(timeout=5)
             assert not worker.is_alive()
-            assert str(outcome.get("error")) == "Unknown error"
+            assert str(outcome.get("error")) == "Transcription was canceled"
             assert process.timeline == timeline
         finally:
             release_reader.set()
@@ -1590,6 +1592,27 @@ class TestMeetingShutdown:
         transcriber.moveToThread(owner)
         with pytest.raises(RuntimeError, match="owning Qt thread"):
             transcriber.dispose_in_owner_thread()
+def test_module_import_does_not_load_engine_libraries():
+    """Every transcription spawns a process that imports this module first.
+
+    The engine libraries take seconds to import, more than a short file takes
+    to transcribe, so each engine imports its own on demand.
+    """
+    heavy = ["torch", "transformers", "faster_whisper", "whisper", "stable_whisper"]
+    code = (
+        "import sys\n"
+        "import buzz.transcriber.whisper_file_transcriber\n"
+        f"print('loaded=' + ','.join(m for m in {heavy!r} if m in sys.modules))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "loaded=\n" in result.stdout
 
 
 class TestCheckFileHasAudioStream:
@@ -1690,13 +1713,13 @@ class TestWhisperFileTranscriber:
             pytest.param(
                 "/a/b/c.mp4",
                 OutputFormat.SRT,
-                "/a/b/c-translate--Whisper-tiny.srt",
+                "/a/b/c-translate--OpenAI Whisper-tiny.srt",
                 marks=pytest.mark.skipif(platform.system() == "Windows", reason=""),
             ),
             pytest.param(
                 "C:\\a\\b\\c.mp4",
                 OutputFormat.SRT,
-                "C:\\a\\b\\c-translate--Whisper-tiny.srt",
+                "C:\\a\\b\\c-translate--OpenAI Whisper-tiny.srt",
                 marks=pytest.mark.skipif(platform.system() != "Windows", reason=""),
             ),
         ],
@@ -1911,21 +1934,14 @@ class TestWhisperFileTranscriber:
                 type(self).extract_calls.append((requested_url, download))
                 if requested_url != url:
                     raise ValueError(f"unexpected URL: {requested_url}")
-                return {"title": "whisper-french.mp3"}
-
-            @staticmethod
-            def sanitize_info(info):
-                return info
-
-            def download(self, requested_urls):
-                type(self).download_calls.append(tuple(requested_urls))
-                if requested_urls != [url]:
-                    raise ValueError(f"unexpected URLs: {requested_urls}")
-                shutil.copyfile(test_audio_path, self.options["outtmpl"])
-                return 0
+                assert download is True
+                path = self.options["outtmpl"] % {"ext": "mp3"}
+                shutil.copyfile(test_audio_path, path)
+                type(self).download_calls.append((requested_url,))
+                return {"title": "whisper-french.mp3", "filepath": path}
 
         monkeypatch.setattr(
-            "buzz.transcriber.file_transcriber.YoutubeDL", FakeYoutubeDL
+            "yt_dlp.YoutubeDL", FakeYoutubeDL
         )
 
         mock_progress = Mock()
@@ -1944,6 +1960,10 @@ class TestWhisperFileTranscriber:
                 source=FileTranscriptionTask.Source.URL_IMPORT,
             )
         )
+        # The queue worker downloads URL audio before transcribing it.
+        transcriber.download()
+        assert os.path.isfile(transcriber.transcription_task.file_path)
+
         transcriber.progress.connect(mock_progress)
         transcriber.completed.connect(mock_completed)
         with qtbot.wait_signal(
@@ -1958,7 +1978,7 @@ class TestWhisperFileTranscriber:
         assert FakeYoutubeDL.extract_calls == [
             (
                 "https://github.com/chidiwilliams/buzz/raw/main/testdata/whisper-french.mp3",
-                False,
+                True,
             )
         ]
         assert FakeYoutubeDL.download_calls == [
@@ -2187,7 +2207,7 @@ class TestDetailedWhisperResult:
         )
         modify_model = Mock()
         monkeypatch.setattr(
-            "buzz.transcriber.whisper_file_transcriber.stable_whisper.modify_model",
+            "stable_whisper.modify_model",
             modify_model,
         )
         monkeypatch.setattr(
@@ -2227,11 +2247,11 @@ class TestDetailedWhisperResult:
         pipeline = Mock()
         pipeline.transcribe.return_value = (iter((raw_segment,)), SimpleNamespace())
         monkeypatch.setattr(
-            "buzz.transcriber.whisper_file_transcriber.faster_whisper.WhisperModel",
+            "faster_whisper.WhisperModel",
             Mock(return_value=Mock()),
         )
         monkeypatch.setattr(
-            "buzz.transcriber.whisper_file_transcriber.faster_whisper.BatchedInferencePipeline",
+            "faster_whisper.BatchedInferencePipeline",
             Mock(return_value=pipeline),
         )
         monkeypatch.setattr(
@@ -2239,7 +2259,7 @@ class TestDetailedWhisperResult:
             Mock(return_value="pcm"),
         )
         monkeypatch.setattr(
-            "buzz.transcriber.whisper_file_transcriber.torch.cuda.is_available",
+            "torch.cuda.is_available",
             Mock(return_value=False),
         )
 
@@ -2261,6 +2281,7 @@ class TestDetailedWhisperResult:
 
     def test_ordinary_openai_word_path_keeps_v1_options(self, monkeypatch) -> None:
         raw_result = SimpleNamespace(
+            to_dict=lambda: {},
             segments=[
                 SimpleNamespace(
                     words=[SimpleNamespace(start=0.0, end=0.5, word=" word ")]
@@ -2275,7 +2296,7 @@ class TestDetailedWhisperResult:
             Mock(return_value=model),
         )
         monkeypatch.setattr(
-            "buzz.transcriber.whisper_file_transcriber.stable_whisper.modify_model",
+            "stable_whisper.modify_model",
             Mock(),
         )
         monkeypatch.setattr(
@@ -2303,11 +2324,11 @@ class TestDetailedWhisperResult:
         pipeline = Mock()
         pipeline.transcribe.return_value = (iter((raw_segment,)), SimpleNamespace())
         monkeypatch.setattr(
-            "buzz.transcriber.whisper_file_transcriber.faster_whisper.WhisperModel",
+            "faster_whisper.WhisperModel",
             Mock(return_value=Mock()),
         )
         monkeypatch.setattr(
-            "buzz.transcriber.whisper_file_transcriber.faster_whisper.BatchedInferencePipeline",
+            "faster_whisper.BatchedInferencePipeline",
             Mock(return_value=pipeline),
         )
         monkeypatch.setattr(
@@ -2315,7 +2336,7 @@ class TestDetailedWhisperResult:
             Mock(return_value="pcm"),
         )
         monkeypatch.setattr(
-            "buzz.transcriber.whisper_file_transcriber.torch.cuda.is_available",
+            "torch.cuda.is_available",
             Mock(return_value=False),
         )
         monkeypatch.setattr(
@@ -2354,3 +2375,166 @@ class TestDetailedWhisperResult:
             )
 
         assert any(message.startswith("error = ") for message in messages)
+class _FakeTerminatedProcess:
+    """Stands in for the whisper worker killed by a signal."""
+
+    def __init__(self, exitcode: int):
+        self.exitcode = exitcode
+        self.pid = None
+        self.sentinel = object()
+
+    def is_alive(self):
+        return False
+
+    def start(self):
+        pass
+
+    def join(self, timeout=None):
+        pass
+
+    def terminate(self):
+        pass
+
+
+@pytest.mark.parametrize(
+    "exitcode",
+    [
+        -15,  # SIGTERM, what multiprocessing reports when the app closes
+        -9,  # SIGKILL
+        -2,  # SIGINT
+        143,  # 128 + SIGTERM, shell-style
+    ],
+)
+def test_transcribe_reports_terminated_process_as_canceled(monkeypatch, exitcode):
+    task = FileTranscriptionTask(
+        model_path="",
+        transcription_options=TranscriptionOptions(),
+        file_transcription_options=FileTranscriptionOptions(
+            file_paths=[test_audio_path]
+        ),
+        file_path=test_audio_path,
+    )
+    transcriber = WhisperFileTranscriber(task=task)
+
+    monkeypatch.setattr(
+        "buzz.transcriber.whisper_file_transcriber.multiprocessing.Process",
+        lambda target, args: _FakeTerminatedProcess(exitcode),
+    )
+
+    monkeypatch.setattr(f"{MODULE}.wait", lambda handles: handles)
+    with pytest.raises(Exception, match="Transcription was canceled"):
+        transcriber.transcribe()
+
+
+class TestTranscriberMetadata:
+    """Each engine keeps its full result in the metadata cache of the task."""
+
+    def make_task(self, model_type, word_level_timings=False):
+        return FileTranscriptionTask(
+            model_path="/fake/model",
+            transcription_options=TranscriptionOptions(
+                language="en",
+                word_level_timings=word_level_timings,
+                model=TranscriptionModel(
+                    model_type=model_type, whisper_model_size=WhisperModelSize.TINY
+                ),
+            ),
+            file_transcription_options=FileTranscriptionOptions(file_paths=[test_audio_path]),
+            file_path=test_audio_path,
+        )
+
+    def test_faster_whisper(self, metadata_dir):
+        from faster_whisper.transcribe import Segment as FasterSegment
+        from faster_whisper.transcribe import TranscriptionInfo, Word
+
+        task = self.make_task(ModelType.FASTER_WHISPER, word_level_timings=True)
+        whisper_segment = FasterSegment(
+            id=1, seek=0, start=0.0, end=1.5, text=" Hello there", tokens=[50364, 2425],
+            avg_logprob=-0.25, compression_ratio=1.1, no_speech_prob=0.02,
+            words=[
+                Word(start=0.0, end=0.5, word=" Hello", probability=0.98),
+                Word(start=0.5, end=1.5, word=" there", probability=0.61),
+            ],
+            temperature=0.0,
+        )
+        info = TranscriptionInfo(
+            language="en", language_probability=0.97, duration=1.5,
+            duration_after_vad=1.5, all_language_probs=[("en", 0.97)],
+            transcription_options=None, vad_options=None,
+        )
+        pipeline = Mock()
+        # A generator, like the real pipeline, so it can only be read once
+        pipeline.transcribe.return_value = ((s for s in [whisper_segment]), info)
+
+        with patch("faster_whisper.WhisperModel"), patch(
+            "faster_whisper.BatchedInferencePipeline", return_value=pipeline
+        ), patch(f"{MODULE}.whisper_audio.load_audio"), patch(
+            f"{MODULE}.cuda_works", return_value=False
+        ):
+            segments = WhisperFileTranscriber.transcribe_faster_whisper(task)
+
+        assert [segment.text for segment in segments] == [" Hello", " there"]
+        metadata = metadata_cache.load_metadata(task.uid, metadata_cache.FASTER_WHISPER)
+        assert metadata["info"]["language_probability"] == 0.97
+        saved_segment = metadata["segments"][0]
+        assert saved_segment["no_speech_prob"] == 0.02
+        assert saved_segment["avg_logprob"] == -0.25
+        assert saved_segment["words"][1] == {
+            "start": 0.5, "end": 1.5, "word": " there", "probability": 0.61,
+        }
+
+    def test_openai_whisper(self, metadata_dir):
+        task = self.make_task(ModelType.WHISPER)
+        result = {
+            "text": " Hello",
+            "language": "en",
+            "segments": [{
+                "id": 0, "start": 0.0, "end": 1.5, "text": " Hello", "tokens": [2425],
+                "avg_logprob": -0.3, "compression_ratio": 0.8, "no_speech_prob": 0.04,
+                "temperature": 0.0,
+            }],
+        }
+        model = Mock()
+        model.transcribe.return_value = result
+
+        with patch("whisper.load_model", return_value=model), patch(
+            f"{MODULE}.whisper_audio.load_audio"
+        ), patch(f"{MODULE}.cuda_works", return_value=False):
+            segments = WhisperFileTranscriber.transcribe_openai_whisper(task)
+
+        assert [segment.text for segment in segments] == [" Hello"]
+        assert metadata_cache.load_metadata(task.uid, metadata_cache.OPENAI_WHISPER) == result
+
+    def test_openai_whisper_word_level_timings(self, metadata_dir):
+        task = self.make_task(ModelType.WHISPER, word_level_timings=True)
+        result = Mock()
+        result.segments = []
+        result.to_dict.return_value = {"segments": [{"avg_logprob": -0.3, "words": []}]}
+        model = Mock()
+        model.transcribe.return_value = result
+
+        with patch("whisper.load_model", return_value=model), patch(
+            "stable_whisper.modify_model"
+        ), patch(f"{MODULE}.whisper_audio.load_audio"), patch(
+            f"{MODULE}.cuda_works", return_value=False
+        ):
+            WhisperFileTranscriber.transcribe_openai_whisper(task)
+
+        assert metadata_cache.load_metadata(task.uid, metadata_cache.OPENAI_WHISPER) == {
+            "segments": [{"avg_logprob": -0.3, "words": []}]
+        }
+
+    def test_hugging_face(self, metadata_dir):
+        task = self.make_task(ModelType.HUGGING_FACE)
+        result = {
+            "text": "Hello",
+            "segments": [{"start": 0.0, "end": 1.5, "text": "Hello", "score": 0.9}],
+        }
+        model = Mock(is_mms_model=False)
+        model.transcribe.return_value = result
+
+        with patch("buzz.transformers_whisper.TransformersTranscriber", return_value=model):
+            segments = WhisperFileTranscriber.transcribe_hugging_face(task)
+
+        assert [segment.text for segment in segments] == ["Hello"]
+        assert metadata_cache.load_metadata(task.uid, metadata_cache.HUGGING_FACE) == result

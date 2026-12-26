@@ -4,7 +4,6 @@ import gc
 import uuid
 
 import pytest
-from PyQt6.QtCore import QCoreApplication
 from PyQt6.QtSql import QSqlDatabase, QSqlQuery
 
 import buzz.db.meeting_library_repository as repository_module
@@ -27,19 +26,8 @@ CREATE_MEETING_SQL = """
 """
 
 
-@pytest.fixture(scope="module")
-def qt_core_application():
-    application = QCoreApplication.instance()
-    owns_application = application is None
-    if application is None:
-        application = QCoreApplication([])
-    yield application
-    if owns_application:
-        application.quit()
-
-
 @pytest.fixture
-def database(qt_core_application):
+def database(qapp):
     connection_name = f"meeting-library-{uuid.uuid4()}"
     value = QSqlDatabase.addDatabase("QSQLITE", connection_name)
     value.setDatabaseName(":memory:")

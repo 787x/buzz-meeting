@@ -42,7 +42,6 @@ except ImportError:
     _certifi_ca_bundle = None
 
 import requests
-import whisper
 import huggingface_hub
 import zipfile
 from dataclasses import dataclass
@@ -176,11 +175,23 @@ def get_expected_whisper_model_size(size: WhisperModelSize) -> Optional[int]:
     return WHISPER_MODEL_SIZES.get(size, None)
 
 class ModelType(enum.Enum):
-    WHISPER = "Whisper"
     WHISPER_CPP = "Whisper.cpp"
     HUGGING_FACE = "Hugging Face"
     FASTER_WHISPER = "Faster Whisper"
+    WHISPER = "OpenAI Whisper"
     OPEN_AI_WHISPER_API = "OpenAI Whisper API"
+    # A transcription engine provided by a plugin. Which one is stored in
+    # TranscriptionModel.plugin_engine_id. Not listed with the built-in types:
+    # the dialogs list each plugin engine by its own name instead.
+    PLUGIN = "Plugin"
+
+    @classmethod
+    def _missing_(cls, value):
+        # Migrate old stored values to new display names
+        legacy_map = {
+            "Whisper": cls.WHISPER,
+        }
+        return legacy_map.get(value)
 
     @property
     def supports_initial_prompt(self):
@@ -193,6 +204,8 @@ class ModelType(enum.Enum):
         )
 
     def is_available(self):
+        if self == ModelType.PLUGIN:
+            return False
         if (
             # Hide Faster Whisper option on macOS x86_64
             # See: https://github.com/SYSTRAN/faster-whisper/issues/541
@@ -228,18 +241,6 @@ HUGGING_FACE_MODEL_ALLOW_PATTERNS = [
     "tokenizer.json",
     "tokenizer_config.json",
     "vocab.json",
-]
-
-# MMS models use different patterns - adapters are downloaded on-demand by transformers
-MMS_MODEL_ALLOW_PATTERNS = [
-    "model.safetensors",
-    "pytorch_model.bin",
-    "config.json",
-    "preprocessor_config.json",
-    "tokenizer_config.json",
-    "vocab.json",
-    "special_tokens_map.json",
-    "added_tokens.json",
 ]
 
 # ISO 639-1 to ISO 639-3 language code mapping for MMS models
@@ -410,26 +411,92 @@ def is_qwen_asr_model(model_id: str) -> bool:
         return False
 
 
+def is_fun_asr_model(model_id: str) -> bool:
+    """Detect if a HuggingFace model is a FunASR model.
+
+    FunASR models (e.g. FunAudioLLM/Fun-ASR-Nano-2512-hf) are loaded with
+    AutoModelForSpeechSeq2Seq but, like Qwen3 ASR, are transcribed through the
+    processor's chat-template based ``apply_transcription_request`` API rather
+    than the standard Whisper pipeline.
+
+    Detection criteria:
+    1. Model ID (or local cache path) contains "fun-asr", "fun_asr" or "funasr"
+    2. Model config has a "fun_asr*" model_type (e.g. "fun_asr_nano")
+    """
+    if not model_id:
+        return False
+
+    # Fast check: model ID / cache path pattern
+    lowered = model_id.lower()
+    if any(name in lowered for name in ("fun-asr", "fun_asr", "funasr")):
+        return True
+
+    # For cached/downloaded models, check config.json
+    try:
+        import json
+        if os.path.isdir(model_id):
+            config_path = os.path.join(model_id, "config.json")
+        else:
+            config_path = huggingface_hub.hf_hub_download(
+                model_id, "config.json", local_files_only=True, cache_dir=model_root_dir
+            )
+        with open(config_path) as f:
+            config = json.load(f)
+        return str(config.get("model_type", "")).lower().startswith("fun_asr")
+    except Exception:
+        return False
+
+
 def _snapshot_is_complete(snapshot_path: str) -> bool:
     return os.path.exists(os.path.join(snapshot_path, DOWNLOAD_COMPLETE_MARKER))
 
 
 @dataclass()
 class TranscriptionModel:
+    # Class-level defaults for objects pickled into the settings by versions
+    # that did not have these attributes yet. Not annotated, so that
+    # @dataclass does not turn them into fields.
+    plugin_engine_id = None
+    plugin_model_id = None
+
     def __init__(
         self,
         model_type: ModelType = ModelType.WHISPER,
         whisper_model_size: Optional[WhisperModelSize] = WhisperModelSize.TINY,
-        hugging_face_model_id: Optional[str] = ""
+        hugging_face_model_id: Optional[str] = "",
+        custom_model_id: Optional[str] = None,
+        plugin_engine_id: Optional[str] = None,
+        plugin_model_id: Optional[str] = None,
     ):
         self.model_type = model_type
         self.whisper_model_size = whisper_model_size
         self.hugging_face_model_id = hugging_face_model_id
+        # Identifies which registered Whisper.cpp custom model this refers to when
+        # whisper_model_size is CUSTOM. None means the legacy single custom model,
+        # so objects persisted by older versions keep working unchanged.
+        self.custom_model_id = custom_model_id
+        # ModelType.PLUGIN: the engine key ("<plugin id>/<engine id>") and the
+        # engine's model id ("" for engines without a model choice).
+        self.plugin_engine_id = plugin_engine_id
+        self.plugin_model_id = plugin_model_id
+
+    def plugin_engine(self):
+        """Return the registered plugin engine of a PLUGIN model, or None."""
+        if self.model_type != ModelType.PLUGIN:
+            return None
+        from buzz.plugins import engines
+
+        return engines.get_engine(self.plugin_engine_id)
+
+    def is_available(self) -> bool:
+        if self.model_type == ModelType.PLUGIN:
+            return self.plugin_engine() is not None
+        return self.model_type.is_available()
 
     def __str__(self):
         match self.model_type:
             case ModelType.WHISPER:
-                return f"Whisper ({self.whisper_model_size})"
+                return f"OpenAI Whisper ({self.whisper_model_size})"
             case ModelType.WHISPER_CPP:
                 return f"Whisper.cpp ({self.whisper_model_size})"
             case ModelType.HUGGING_FACE:
@@ -438,6 +505,14 @@ class TranscriptionModel:
                 return f"Faster Whisper ({self.whisper_model_size})"
             case ModelType.OPEN_AI_WHISPER_API:
                 return "OpenAI Whisper API"
+            case ModelType.PLUGIN:
+                registered = self.plugin_engine()
+                name = registered.name if registered else (self.plugin_engine_id or "")
+                model_id = self.plugin_model_id or ""
+                if not model_id:
+                    return name
+                model_name = registered.model_name(model_id) if registered else model_id
+                return f"{name} ({model_name})"
             case _:
                 raise Exception("Unknown model type")
 
@@ -508,9 +583,24 @@ class TranscriptionModel:
 
         if self.model_type == ModelType.WHISPER_CPP:
             if self.whisper_model_size == WhisperModelSize.CUSTOM:
-                # Custom models are stored as a single .bin file directly in model_root_dir
-                logging.debug("Deleting model file: %s", model_path)
-                os.remove(model_path)
+                from buzz.settings.whisper_cpp_custom_models import remove_custom_model
+
+                custom_model_id = getattr(self, "custom_model_id", None)
+                # Only delete the file if Buzz owns it (i.e. it lives inside the
+                # model root, either the legacy file or one downloaded by Buzz).
+                # A model the user registered from their own location is left in
+                # place; we just remove it from the registry.
+                buzz_owns_file = (
+                    model_path is not None
+                    and os.path.normcase(os.path.abspath(model_path)).startswith(
+                        os.path.normcase(os.path.abspath(model_root_dir))
+                    )
+                )
+                if buzz_owns_file and os.path.isfile(model_path):
+                    logging.debug("Deleting model file: %s", model_path)
+                    os.remove(model_path)
+                if custom_model_id:
+                    remove_custom_model(custom_model_id)
             else:
                 # Non-custom models are downloaded via huggingface_hub.
                 # Multiple models share the same repo directory, so we only delete
@@ -537,7 +627,10 @@ class TranscriptionModel:
 
     def get_local_model_path(self) -> Optional[str]:
         if self.model_type == ModelType.WHISPER_CPP:
-            file_path = get_whisper_cpp_file_path(size=self.whisper_model_size)
+            file_path = get_whisper_cpp_file_path(
+                size=self.whisper_model_size,
+                custom_model_id=getattr(self, "custom_model_id", None),
+            )
             if not file_path or not os.path.exists(file_path) or not os.path.isfile(file_path):
                 return None
             if self.whisper_model_size != WhisperModelSize.CUSTOM:
@@ -578,6 +671,19 @@ class TranscriptionModel:
 
         if self.model_type == ModelType.OPEN_AI_WHISPER_API:
             return ""
+
+        if self.model_type == ModelType.PLUGIN:
+            registered = self.plugin_engine()
+            if registered is None:
+                # ModelDownloader reports that the engine is not available.
+                return None
+            try:
+                return registered.engine.model_path(
+                    self.plugin_model_id or "", registered.context()
+                )
+            except Exception:
+                logging.exception("Engine '%s' model_path failed", registered.key)
+                return None
 
         if self.model_type == ModelType.HUGGING_FACE:
             try:
@@ -650,8 +756,26 @@ def get_whisper_cpp_model_names(
     return repo_id, model_name, coreml_name
 
 
-def get_whisper_cpp_file_path(size: WhisperModelSize) -> str:
+WHISPER_CPP_CUSTOM_MODELS_DIR = "custom"
+
+
+def get_whisper_cpp_custom_model_path(custom_model_id: str) -> str:
+    """Default download destination for a custom Whisper.cpp model file."""
+    return os.path.join(
+        model_root_dir, WHISPER_CPP_CUSTOM_MODELS_DIR, f"{custom_model_id}.bin"
+    )
+
+
+def get_whisper_cpp_file_path(
+    size: WhisperModelSize, custom_model_id: Optional[str] = None
+) -> str:
     if size == WhisperModelSize.CUSTOM:
+        if custom_model_id:
+            from buzz.settings.whisper_cpp_custom_models import get_custom_model
+
+            model = get_custom_model(model_root_dir, custom_model_id)
+            return model.path if model is not None else ""
+        # No id: the legacy single custom model at its historical fixed path.
         return os.path.join(model_root_dir, f"ggml-model-whisper-custom.bin")
 
     repo_id, model_name, _ = get_whisper_cpp_model_names(
@@ -679,12 +803,45 @@ def get_whisper_file_path(size: WhisperModelSize) -> str:
     if size == WhisperModelSize.CUSTOM:
         return os.path.join(root_dir, "custom")
 
+    import whisper  # imports torch, so keep it out of app startup
+
     url = whisper._MODELS[size.value]
     return os.path.join(root_dir, os.path.basename(url))
 
 
 SNAPSHOT_DOWNLOAD_ATTEMPTS = 3
 SNAPSHOT_DOWNLOAD_RETRY_DELAY = 5  # seconds, doubled after each failed attempt
+
+MODEL_DOWNLOAD_ATTEMPTS = 3
+MODEL_DOWNLOAD_RETRY_DELAY = 5  # seconds, doubled after each failed attempt
+
+
+def _is_retryable_download_error(exc: requests.RequestException) -> bool:
+    """Dropped connections, timeouts and server errors are worth retrying; a 404 is not."""
+    response = getattr(exc, "response", None)
+    if response is None:
+        return True
+    return response.status_code == 429 or response.status_code >= 500
+
+
+def _snapshot_retry_delay(exc: Exception, attempt: int) -> int:
+    delay = SNAPSHOT_DOWNLOAD_RETRY_DELAY * (2 ** attempt)
+    # snapshot_download wraps Hub HTTP failures when no local snapshot exists.
+    cause = exc.__cause__ if isinstance(exc, LocalEntryNotFoundError) else exc
+    response = getattr(cause, "response", None)
+    if response is None or response.status_code != 429:
+        return delay
+
+    from huggingface_hub.utils import parse_ratelimit_headers
+
+    limit = parse_ratelimit_headers(response.headers)
+    if limit and limit.remaining == 0:
+        # Allow for rounding at the reset boundary, bounded to one Hub window.
+        return max(delay, min(300, limit.reset_in_seconds + 1))
+    retry_after = response.headers.get("Retry-After", "")
+    if retry_after.isascii() and retry_after.isdigit() and len(retry_after) <= 10:
+        return max(delay, min(300, int(retry_after)))
+    return delay
 
 
 def _snapshot_download_worker(result_queue, repo_id, allow_patterns, cache_dir, etag_timeout, max_workers):
@@ -712,7 +869,7 @@ def _snapshot_download_worker(result_queue, repo_id, allow_patterns, cache_dir, 
                 requests.RequestException) as exc:
             last_error = exc
             if attempt < SNAPSHOT_DOWNLOAD_ATTEMPTS - 1:
-                delay = SNAPSHOT_DOWNLOAD_RETRY_DELAY * (2 ** attempt)
+                delay = _snapshot_retry_delay(exc, attempt)
                 logging.warning(
                     "Download of %s failed (attempt %s/%s): %s. Retrying in %ss",
                     repo_id, attempt + 1, SNAPSHOT_DOWNLOAD_ATTEMPTS, exc, delay,
@@ -853,7 +1010,9 @@ class ModelDownloader(QRunnable):
         if self.custom_model_url:
             url = self.custom_model_url
             file_path = get_whisper_cpp_file_path(
-                size=self.model.whisper_model_size)
+                size=self.model.whisper_model_size,
+                custom_model_id=getattr(self.model, "custom_model_id", None),
+            )
             self.download_model_to_path(url=url, file_path=file_path)
             return
 
@@ -923,6 +1082,8 @@ class ModelDownloader(QRunnable):
             model_path, f"ggml-{model_name}.bin"))
 
     def _download_whisper(self) -> None:
+        import whisper
+
         url = whisper._MODELS[self.model.whisper_model_size.value]
         file_path = get_whisper_file_path(
             size=self.model.whisper_model_size)
@@ -967,6 +1128,36 @@ class ModelDownloader(QRunnable):
     def _download_openai_whisper_api(self) -> None:
         self.signals.finished.emit("")
 
+    def _download_plugin(self) -> None:
+        from buzz.plugins import engines
+
+        registered = self.model.plugin_engine()
+        if registered is None:
+            self.signals.error.emit(
+                engines.engine_unavailable_message(self.model.plugin_engine_id)
+            )
+            return
+
+        def progress(current: int, total: int) -> None:
+            self.signals.progress.emit((current, total))
+
+        try:
+            model_path = registered.engine.download_model(
+                self.model.plugin_model_id or "",
+                registered.context(),
+                progress,
+                lambda: self.stopped,
+            )
+        except Exception as exc:
+            logging.exception("Engine '%s' model download failed", registered.key)
+            if not self.stopped:
+                self.signals.error.emit(str(exc) or _("Error"))
+            return
+
+        if self.stopped:
+            return
+        self.signals.finished.emit(model_path or "")
+
     def run(self) -> None:
         logging.debug("Downloading model: %s, %s", self.model,
                       self.model.hugging_face_model_id)
@@ -981,6 +1172,8 @@ class ModelDownloader(QRunnable):
             self._download_hugging_face()
         elif self.model.model_type == ModelType.OPEN_AI_WHISPER_API:
             self._download_openai_whisper_api()
+        elif self.model.model_type == ModelType.PLUGIN:
+            self._download_plugin()
         else:
             raise Exception("Invalid model type: " + self.model.model_type.value)
 
@@ -1185,21 +1378,20 @@ class ModelDownloader(QRunnable):
                 "model."
             )
 
-    def download_model(
+    def _download_attempt(
         self, url: str, file_path: str, expected_sha256: Optional[str]
-    ) -> bool:
-        logging.debug(f"Downloading model from {url} to {file_path}")
+    ) -> str:
+        """One try at downloading `url`, resuming whatever earlier tries left on disk.
 
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-
-        if os.path.exists(file_path) and not os.path.isfile(file_path):
-            raise RuntimeError(f"{file_path} exists and is not a regular file")
-
+        Returns "downloaded", "verified" when the file on disk was already
+        complete and checked, or "cancelled". The resume point is re-read from
+        disk every time, as a failed try may have appended to the file first.
+        """
         resume_from, file_mode, already_downloaded = self._prepare_resume_download(
             url, file_path, expected_sha256,
         )
         if already_downloaded:
-            return True
+            return "verified"
 
         if resume_from > 0:
             supports_range = self._check_range_support(url)
@@ -1210,7 +1402,50 @@ class ModelDownloader(QRunnable):
             supports_range = False
 
         if not self._stream_download(url, file_path, resume_from, file_mode, supports_range):
-            return False
+            return "cancelled"
+        return "downloaded"
+
+    def _wait_unless_stopped(self, seconds: float) -> bool:
+        """Sleep for `seconds`, returning False early if the download was cancelled."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if self.stopped:
+                return False
+            time.sleep(min(0.2, deadline - time.monotonic()))
+        return not self.stopped
+
+    def download_model(
+        self, url: str, file_path: str, expected_sha256: Optional[str]
+    ) -> bool:
+        logging.debug(f"Downloading model from {url} to {file_path}")
+
+        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+
+        if os.path.exists(file_path) and not os.path.isfile(file_path):
+            raise RuntimeError(f"{file_path} exists and is not a regular file")
+
+        for attempt in range(MODEL_DOWNLOAD_ATTEMPTS):
+            try:
+                outcome = self._download_attempt(url, file_path, expected_sha256)
+                if outcome == "cancelled":
+                    return False
+                if outcome == "verified":
+                    return True
+                break
+            except requests.RequestException as exc:
+                if (
+                    self.stopped
+                    or attempt == MODEL_DOWNLOAD_ATTEMPTS - 1
+                    or not _is_retryable_download_error(exc)
+                ):
+                    raise
+                delay = MODEL_DOWNLOAD_RETRY_DELAY * (2 ** attempt)
+                logging.warning(
+                    "Download of %s failed (attempt %s/%s): %s. Retrying in %ss",
+                    url, attempt + 1, MODEL_DOWNLOAD_ATTEMPTS, exc, delay,
+                )
+                if not self._wait_unless_stopped(delay):
+                    return False
 
         self._verify_sha256(file_path, expected_sha256)
 

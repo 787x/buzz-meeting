@@ -3,6 +3,7 @@ import logging
 import platform
 import os
 import sys
+import socket
 import wave
 import time
 import tempfile
@@ -15,11 +16,13 @@ from platformdirs import user_cache_dir
 # Preload CUDA libraries before importing torch
 from buzz import cuda_setup  # noqa: F401
 
-import torch
+# torch, whisper, faster_whisper, transformers and openai are imported where they
+# are used: importing them all takes seconds, and opening the live recording window
+# would otherwise freeze the UI while only the selected backend needs its library.
 import numpy as np
-import sounddevice
-from sounddevice import PortAudioError
-from openai import OpenAI
+from buzz.transcriber.cuda_device import cuda_works
+from buzz.sounddevice_compat import PortAudioError, sounddevice
+
 from PyQt6.QtCore import QObject, pyqtSignal
 
 from buzz import whisper_audio
@@ -31,11 +34,7 @@ from buzz.model_loader import ModelType, map_language_to_mms
 from buzz.settings.settings import Settings
 from buzz.transcriber.live_segmenter import LiveSegmenter
 from buzz.transcriber.transcriber import TranscriptionOptions, Task, DEFAULT_WHISPER_TEMPERATURE
-from buzz.transformers_whisper import TransformersTranscriber
 from buzz.settings.recording_transcriber_mode import RecordingTranscriberMode
-
-import whisper
-import faster_whisper
 
 
 _WHISPER_CPP_STDERR_TAIL_MAX_BYTES = 64 * 1024
@@ -114,6 +113,8 @@ class RecordingTranscriber(QObject):
         self._stderr_out_of_device_memory = False
         self._stderr_lock = threading.Lock()
         self._stderr_generation = 0
+        self.use_cuda = False
+        self._whisper_server_port: int = 3003
 
     def start(self):
         self.is_running = True
@@ -218,15 +219,8 @@ class RecordingTranscriber(QObject):
     def _load_model(self):
         model_path = self.model_path
 
-        force_cpu = os.getenv("BUZZ_FORCE_CPU", "false")
-        use_cuda = torch.cuda.is_available() and force_cpu == "false"
-
-        if torch.cuda.is_available():
-            logging.debug(f"CUDA version detected: {torch.version.cuda}")
-
-        if self.transcription_options.model.model_type == ModelType.WHISPER:
-            device = "cuda" if use_cuda else "cpu"
-            return whisper.load_model(model_path, device=device)
+        if self.transcription_options.model.model_type == ModelType.PLUGIN:
+            return self._load_plugin_session()
 
         if self.transcription_options.model.model_type == ModelType.WHISPER_CPP:
             self.start_local_whisper_server()
@@ -239,18 +233,52 @@ class RecordingTranscriber(QObject):
                     )
             return None
 
+        if self.transcription_options.model.model_type == ModelType.OPEN_AI_WHISPER_API:
+            from openai import OpenAI
+
+            custom_openai_base_url = self.settings.value(
+                key=Settings.Key.CUSTOM_OPENAI_BASE_URL, default_value="",
+            )
+            self.openai_client = OpenAI(
+                api_key=self.transcription_options.openai_access_token,
+                base_url=custom_openai_base_url if custom_openai_base_url else None,
+                max_retries=0,
+            )
+            logging.debug(
+                "Will use whisper API on %s, %s",
+                custom_openai_base_url, self.whisper_api_model,
+            )
+            return None
+
+        # Only the backends that run in this process need torch
+        import torch
+
+        force_cpu = os.getenv("BUZZ_FORCE_CPU", "false")
+        use_cuda = cuda_works() and force_cpu == "false"
+        self.use_cuda = use_cuda
+
+        if torch.cuda.is_available():
+            logging.debug(f"CUDA version detected: {torch.version.cuda}")
+
+        if self.transcription_options.model.model_type == ModelType.WHISPER:
+            import whisper
+
+            device = "cuda" if use_cuda else "cpu"
+            return whisper.load_model(model_path, device=device)
+
         if self.transcription_options.model.model_type == ModelType.FASTER_WHISPER:
+            import faster_whisper
+
             model_root_dir = user_cache_dir("Buzz")
             model_root_dir = os.path.join(model_root_dir, "models")
             model_root_dir = os.getenv("BUZZ_MODEL_ROOT", model_root_dir)
 
             device = "auto"
-            if torch.cuda.is_available() and torch.version.cuda < "12":
-                logging.debug("Unsupported CUDA version (<12), using CPU")
+            if not cuda_works():
+                logging.debug("CUDA not available or not functional, using CPU")
                 device = "cpu"
-
-            if not torch.cuda.is_available():
-                logging.debug("CUDA is not available, using CPU")
+            elif torch.version.cuda < "12":
+                logging.debug("Unsupported CUDA version (<12), using CPU")
                 device = "cpu"
 
             if force_cpu != "false":
@@ -271,25 +299,51 @@ class RecordingTranscriber(QObject):
                 cpu_threads=(os.cpu_count() or 8) // 2,
             )
 
-        if self.transcription_options.model.model_type == ModelType.OPEN_AI_WHISPER_API:
-            custom_openai_base_url = self.settings.value(
-                key=Settings.Key.CUSTOM_OPENAI_BASE_URL, default_value="",
-            )
-            self.openai_client = OpenAI(
-                api_key=self.transcription_options.openai_access_token,
-                base_url=custom_openai_base_url if custom_openai_base_url else None,
-                max_retries=0,
-            )
-            logging.debug(
-                "Will use whisper API on %s, %s",
-                custom_openai_base_url, self.whisper_api_model,
-            )
-            return None
+        from buzz.transformers_whisper import TransformersTranscriber
 
         return TransformersTranscriber(model_path)
 
+    def _load_plugin_session(self):
+        from buzz.plugins import engines
+
+        model = self.transcription_options.model
+        registered = model.plugin_engine()
+        if registered is None:
+            self.error.emit(engines.engine_unavailable_message(model.plugin_engine_id))
+            return None
+        try:
+            request = engines.build_request(
+                registered, self.transcription_options, self.model_path
+            )
+            session = registered.engine.start_live_session(
+                request, registered.context()
+            )
+        except Exception as exc:
+            logging.exception("Engine '%s' failed to start live session", registered.key)
+            self.error.emit(str(exc))
+            return None
+        if session is None:
+            self.error.emit(_("The transcription engine failed to start."))
+        return session
+
+    def _transcribe_plugin(self, samples, session, initial_prompt):
+        if self.sample_rate != whisper_audio.SAMPLE_RATE and samples.size:
+            # Engines always get 16 kHz audio, whatever the microphone records.
+            target_size = int(round(samples.size * whisper_audio.SAMPLE_RATE / self.sample_rate))
+            samples = np.interp(
+                np.linspace(0, samples.size - 1, num=target_size),
+                np.arange(samples.size),
+                samples,
+            ).astype(np.float32)
+        engine = self.transcription_options.model.plugin_engine()
+        prompt = initial_prompt if engine and engine.engine.supports_initial_prompt else ""
+        return {"text": session.transcribe(samples, prompt) or ""}
+
     def _transcribe(self, samples, model, initial_prompt):
         model_type = self.transcription_options.model.model_type
+
+        if model_type == ModelType.PLUGIN:
+            return self._transcribe_plugin(samples, model, initial_prompt)
 
         if model_type == ModelType.WHISPER:
             return self._transcribe_whisper(samples, model, initial_prompt)
@@ -307,6 +361,8 @@ class RecordingTranscriber(QObject):
         return self._transcribe_via_api(samples, initial_prompt)
 
     def _transcribe_whisper(self, samples, model, initial_prompt):
+        import whisper
+
         assert isinstance(model, whisper.Whisper)
         return model.transcribe(
             audio=samples,
@@ -315,10 +371,12 @@ class RecordingTranscriber(QObject):
             initial_prompt=initial_prompt,
             temperature=DEFAULT_WHISPER_TEMPERATURE,
             no_speech_threshold=0.4,
-            fp16=False,
+            fp16=self.use_cuda,
         )
 
     def _transcribe_faster_whisper(self, samples, model, initial_prompt):
+        import faster_whisper
+
         assert isinstance(model, faster_whisper.WhisperModel)
         segments, _ = model.transcribe(
             audio=samples,
@@ -337,6 +395,8 @@ class RecordingTranscriber(QObject):
         return {"text": " ".join(segment.text for segment in segments)}
 
     def _transcribe_hugging_face(self, samples, model):
+        from buzz.transformers_whisper import TransformersTranscriber
+
         assert isinstance(model, TransformersTranscriber)
         if model.is_mms_model:
             language = map_language_to_mms(
@@ -415,11 +475,21 @@ class RecordingTranscriber(QObject):
         os.unlink(temp_filename)
         return result
 
-    @staticmethod
-    def _release_model(model):
+    def _close_plugin_session(self, session):
+        if self.transcription_options.model.model_type != ModelType.PLUGIN or not session:
+            return
+        try:
+            session.close()
+        except Exception:
+            logging.exception("Failed to close the live transcription session")
+
+    def _release_model(self, model):
+        self._close_plugin_session(model)
         if model:
             del model
-        if torch.cuda.is_available():
+        # Nothing to free if no backend imported torch (whisper.cpp and the API)
+        torch = sys.modules.get("torch")
+        if torch is not None and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     def _cleanup_model(self, model):
@@ -587,10 +657,14 @@ class RecordingTranscriber(QObject):
         if not os.path.exists(server_path):
             server_path = os.path.join(APP_BASE_DIR, "buzz", "whisper_cpp", server_executable)
 
+        # Pick a free port to avoid conflicts when multiple tests or instances run concurrently
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _s:
+            _s.bind(('127.0.0.1', 0))
+            self._whisper_server_port = _s.getsockname()[1]
+
         cmd = [
             server_path,
-            "--host", "0.0.0.0",
-            "--port", "3003",
+            "--port", str(self._whisper_server_port),
             "--inference-path", "/audio/transcriptions",
             "--threads", str(os.getenv("BUZZ_WHISPERCPP_N_THREADS", (os.cpu_count() or 8) // 2)),
             "--model", self.model_path,
@@ -612,6 +686,10 @@ class RecordingTranscriber(QObject):
 
         logging.debug(f"Starting Whisper server with command: {' '.join(cmd)}")
 
+        # Imported here, as whisper_cpp probes Vulkan devices on import
+        from buzz.transcriber.whisper_cpp import WhisperCpp
+
+        env = WhisperCpp._whisper_env()
         try:
             if sys.platform == "win32":
                 process = subprocess.Popen(
@@ -619,6 +697,7 @@ class RecordingTranscriber(QObject):
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                     shell=False,
+                    env=env,
                     creationflags=subprocess.CREATE_NO_WINDOW
                 )
             else:
@@ -627,6 +706,7 @@ class RecordingTranscriber(QObject):
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                     shell=False,
+                    env=env,
                 )
             self.process = process
         except Exception as e:
@@ -674,9 +754,11 @@ class RecordingTranscriber(QObject):
 
             return
 
+        from openai import OpenAI
+
         self.openai_client = OpenAI(
             api_key="not-used",
-            base_url="http://127.0.0.1:3003",
+            base_url=f"http://127.0.0.1:{self._whisper_server_port}",
             timeout=30.0,
             max_retries=0
         )

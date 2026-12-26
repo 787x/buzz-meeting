@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import threading
 from functools import partial
+import uuid
 from typing import List
 from unittest.mock import Mock, call, patch
 from uuid import UUID
@@ -21,6 +22,7 @@ from PyQt6.QtWidgets import (
 )
 from pytestqt.qtbot import QtBot
 
+from buzz import metadata_cache
 from buzz.locale import _
 from buzz.meeting.meeting_library import MeetingLibraryService
 from buzz.meeting.meeting_detail import MeetingDetailNotFoundError, MeetingDetailService
@@ -49,6 +51,12 @@ from buzz.widgets.transcription_tasks_table_widget import (
     TranscriptionTasksTableWidget,
 )
 from tests.widgets.meetings_library_widget_test import make_entry
+from buzz.settings.settings import Settings
+from buzz.transcriber.transcriber import FileTranscriptionOptions, TranscriptionOptions
+from buzz.widgets.transcriber.speaker_identification_options_widget import (
+    SpeakerIdentificationOptions,
+)
+from buzz.widgets.transcription_tasks_table_widget import Column
 
 mock_transcriptions: List[Transcription] = [
     Transcription(status="completed"),
@@ -74,6 +82,9 @@ def qapp_cls():
 
 @pytest.fixture(autouse=True)
 def disable_plugin_initialization(monkeypatch):
+    # Keep unrelated window tests independent of host GPU detection and the
+    # delayed installer dialog. The prompt tests supply their own device state.
+    monkeypatch.setattr("buzz.cuda_manager.is_nvidia_gpu_present", lambda: False)
     monkeypatch.setattr(
         "buzz.widgets.main_window.PluginManager.initialize", lambda self: None
     )
@@ -106,6 +117,24 @@ class _LocalModel(TranscriptionModel):
 
     def get_local_model_path(self):
         return self.model_path
+@pytest.fixture(autouse=True)
+def restore_file_transcriber_preferences():
+    """MainWindow uses the real app settings, and FileTranscriberWidget saves its
+    preferences (e.g. the TXT export format used in these tests) on close.
+    Snapshot the group and restore it so tests don't leak into user settings."""
+    settings = Settings().settings
+    settings.beginGroup("file_transcriber")
+    snapshot = {key: settings.value(key) for key in settings.allKeys()}
+    settings.endGroup()
+
+    yield
+
+    settings.beginGroup("file_transcriber")
+    settings.remove("")
+    for key, value in snapshot.items():
+        settings.setValue(key, value)
+    settings.endGroup()
+    settings.sync()
 
 
 class TestMainWindow:
@@ -367,6 +396,31 @@ class TestMainWindow:
         assert window.windowIcon().pixmap(QSize(64, 64)).isNull() is False
         window.close()
 
+    def test_file_quit_action_quits_through_system_tray(
+        self, qtbot, transcription_service
+    ):
+        window = MainWindow(transcription_service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+
+        with patch.object(window.system_tray, "quit") as quit_mock:
+            window.menu_bar.quit_action.trigger()
+
+        quit_mock.assert_called_once()
+        window.close()
+
+    def test_tray_quit_retries_after_meeting_cleanup(self, qtbot, transcription_service):
+        window = MainWindow(transcription_service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+        window.meeting_final = Mock()
+        window.meeting_final.close.side_effect = [False, True]
+        with patch.object(window.system_tray.app, "quit") as quit_app:
+            window.system_tray.quit()
+            quit_app.assert_not_called()
+            assert not window.system_tray.closed
+            qtbot.waitUntil(lambda: window.system_tray.closed)
+            quit_app.assert_called_once()
+        assert window.meeting_final.close.call_count == 2
+
     def test_queue_busy_changes_are_serialized_on_gui_thread(
         self, qtbot, transcription_service
     ):
@@ -391,6 +445,43 @@ class TestMainWindow:
         ]
         window.close()
 
+    @staticmethod
+    def _schedule_cuda_prompt(window: MainWindow):
+        """Run _maybe_show_cuda_prompt as on a machine with an NVIDIA GPU and
+        CPU-only torch, without touching the real CUDA_PROMPT_SHOWN setting."""
+        window.settings = Mock()
+        window.settings.value.return_value = False
+        with patch("buzz.cuda_manager.is_nvidia_gpu_present", return_value=True), \
+                patch("buzz.cuda_manager.should_offer_cuda_prompt", return_value=True), \
+                patch("buzz.cuda_manager.is_cuda_torch_installed", return_value=False):
+            window._maybe_show_cuda_prompt()
+
+    def test_cuda_prompt_shows_after_delay(self, qtbot: QtBot, transcription_service):
+        with patch("buzz.cuda_manager.is_nvidia_gpu_present", return_value=False):
+            window = MainWindow(transcription_service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+
+        with patch("buzz.widgets.cuda_installer_widget.CudaInstallerDialog") as dialog:
+            self._schedule_cuda_prompt(window)
+            qtbot.waitUntil(lambda: dialog.called, timeout=2000)
+
+        dialog.assert_called_once_with(window)
+
+    def test_cuda_prompt_does_not_fire_after_window_is_deleted(
+        self, qtbot: QtBot, transcription_service
+    ):
+        with patch("buzz.cuda_manager.is_nvidia_gpu_present", return_value=False):
+            window = MainWindow(transcription_service, fake_meeting_library_service)
+
+        with patch("buzz.widgets.cuda_installer_widget.CudaInstallerDialog") as dialog:
+            self._schedule_cuda_prompt(window)
+            # The window goes away before the 500 ms prompt delay is up.
+            window.close()
+            sip.delete(window)
+            qtbot.wait(800)
+
+        dialog.assert_not_called()
+
     def test_should_run_file_transcription_task(
         self, qtbot: QtBot, transcription_service
     ):
@@ -409,6 +500,122 @@ class TestMainWindow:
 
         table_widget.setCurrentIndex(table_widget.model().index(0, 0))
         assert open_transcript_action.isEnabled()
+        window.close()
+
+    @pytest.mark.parametrize("url", [None, "https://example.com/audio.mp3"])
+    def test_imported_tasks_get_speaker_identification_options(
+        self, qtbot: QtBot, transcription_service, url
+    ):
+        window = MainWindow(transcription_service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+        file_paths = None if url else [
+            get_test_asset("whisper-french.mp3"),
+            get_test_asset("whisper-french.mp3"),
+        ]
+
+        with patch.object(window, "add_task") as add_task:
+            window.on_file_transcriber_triggered((
+                TranscriptionOptions(),
+                FileTranscriptionOptions(file_paths=file_paths, url=url),
+                "/path/to/model",
+                SpeakerIdentificationOptions(
+                    identify_speakers=True,
+                    speaker_diarizer="sortformer",
+                    speaker_count=None,
+                    merge_speaker_sentences=False,
+                ),
+            ))
+
+        tasks = [call[0][0] for call in add_task.call_args_list]
+        assert len(tasks) == (1 if url else 2)
+        for task in tasks:
+            assert task.identify_speakers is True
+            assert task.speaker_diarizer == "sortformer"
+            assert task.speaker_count is None
+            assert task.merge_speaker_sentences is False
+        window.close()
+
+    @staticmethod
+    def _folder_watch_task() -> FileTranscriptionTask:
+        file_path = get_test_asset("whisper-french.mp3")
+        return FileTranscriptionTask(
+            file_path=file_path,
+            original_file_path=file_path,
+            transcription_options=TranscriptionOptions(),
+            file_transcription_options=FileTranscriptionOptions(
+                file_paths=[file_path]
+            ),
+            model_path="",
+            source=FileTranscriptionTask.Source.FOLDER_WATCH,
+        )
+
+    def test_folder_watch_task_is_listed_at_once_and_transcribed_once_settled(
+        self, qtbot: QtBot, transcription_service
+    ):
+        window = MainWindow(transcription_service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+        task = self._folder_watch_task()
+
+        with patch.object(window.transcriber_worker, "add_task") as add_task:
+            window.on_folder_watch_task_found(task)
+            assert transcription_service.is_transcription_queued(task.uid)
+            add_task.assert_not_called()
+
+            window.on_folder_watch_task_settled(task)
+            add_task.assert_called_once_with(task)
+
+        window.close()
+
+    def test_folder_watch_task_stopped_before_it_settles_is_not_transcribed(
+        self, qtbot: QtBot, transcription_service
+    ):
+        window = MainWindow(transcription_service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+        task = self._folder_watch_task()
+
+        with patch.object(window.transcriber_worker, "add_task") as add_task:
+            window.on_folder_watch_task_found(task)
+            transcription_service.update_transcription_as_canceled(task.uid)
+
+            window.on_folder_watch_task_settled(task)
+            add_task.assert_not_called()
+
+        window.close()
+
+    def test_folder_watch_task_deleted_before_it_settles_is_not_transcribed(
+        self, qtbot: QtBot, transcription_service
+    ):
+        window = MainWindow(transcription_service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+        task = self._folder_watch_task()
+
+        with patch.object(window.transcriber_worker, "add_task") as add_task:
+            window.on_folder_watch_task_found(task)
+
+            table_widget = self._get_tasks_table(window)
+            table_widget.selectRow(0)
+            self._press_delete(table_widget)
+            assert table_widget.model().rowCount() == 0
+
+            window.on_folder_watch_task_settled(task)
+            add_task.assert_not_called()
+
+        window.close()
+
+    def test_folder_watch_task_discarded_before_it_settles_is_canceled(
+        self, qtbot: QtBot, transcription_service
+    ):
+        window = MainWindow(transcription_service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+        task = self._folder_watch_task()
+
+        window.on_folder_watch_task_found(task)
+        window.on_folder_watch_task_discarded(task)
+
+        transcription = transcription_service.transcription_dao.find_by_id(
+            str(task.uid)
+        )
+        assert transcription.status == FileTranscriptionTask.Status.CANCELED.value
         window.close()
 
     @staticmethod
@@ -439,26 +646,17 @@ class TestMainWindow:
                 type(self).extract_calls.append((requested_url, download))
                 if requested_url != source_url:
                     raise ValueError(f"unexpected URL: {requested_url}")
-                return {"title": "whisper-french.mp3"}
-
-            @staticmethod
-            def sanitize_info(info):
-                return info
-
-            def download(self, requested_urls):
-                type(self).download_calls.append(tuple(requested_urls))
-                if requested_urls != [source_url]:
-                    raise ValueError(f"unexpected URLs: {requested_urls}")
-                shutil.copyfile(
-                    get_test_asset("whisper-french.mp3"), self.options["outtmpl"]
-                )
-                return 0
+                assert download is True
+                path = self.options["outtmpl"] % {"ext": "mp3"}
+                shutil.copyfile(get_test_asset("whisper-french.mp3"), path)
+                type(self).download_calls.append((requested_url,))
+                return {"title": "whisper-french.mp3", "filepath": path}
 
         monkeypatch.setattr(
-            "buzz.transcriber.file_transcriber.YoutubeDL", FakeYoutubeDL
+            "yt_dlp.YoutubeDL", FakeYoutubeDL
         )
         monkeypatch.setattr(
-            "buzz.file_transcriber_queue_worker.WhisperFileTranscriber",
+            "buzz.transcriber.whisper_file_transcriber.WhisperFileTranscriber",
             _LocalArtifactWhisperFileTranscriber,
         )
 
@@ -514,7 +712,7 @@ class TestMainWindow:
         assert FakeYoutubeDL.extract_calls == [
             (
                 "https://github.com/chidiwilliams/buzz/raw/main/testdata/whisper-french.mp3",
-                False,
+                True,
             )
         ]
         assert FakeYoutubeDL.download_calls == [
@@ -671,6 +869,599 @@ class TestMainWindow:
         assert window.toolbar.clear_history_action.isEnabled() is False
         window.close()
 
+    @staticmethod
+    def _press_delete(
+        table_widget: QTableView, reply=QMessageBox.StandardButton.Yes
+    ) -> Mock:
+        with patch("PyQt6.QtWidgets.QMessageBox.exec") as question_message_box_mock:
+            question_message_box_mock.return_value = reply
+            table_widget.keyPressEvent(
+                QKeyEvent(
+                    QKeyEvent.Type.KeyPress,
+                    Qt.Key.Key_Delete,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+            )
+        return question_message_box_mock
+
+    @pytest.mark.parametrize("transcription_dao", [mock_transcriptions], indirect=True)
+    def test_should_clear_history_when_delete_pressed(
+        self, qtbot, transcription_dao, transcription_segment_dao
+    ):
+        window = MainWindow(
+            TranscriptionService(transcription_dao, transcription_segment_dao),
+            fake_meeting_library_service,
+        )
+        qtbot.add_widget(window)
+
+        table_widget = self._get_tasks_table(window)
+        table_widget.selectAll()
+
+        with patch.object(window.transcriber_worker, "cancel_task") as cancel_task:
+            question_message_box_mock = self._press_delete(table_widget)
+
+        question_message_box_mock.assert_called_once()
+        cancel_task.assert_not_called()
+        assert table_widget.model().rowCount() == 0
+        window.close()
+
+    @pytest.mark.parametrize(
+        "transcription_dao",
+        [[Transcription(status="queued")], [Transcription(status="in_progress")]],
+        ids=["queued", "in_progress"],
+        indirect=True,
+    )
+    def test_should_cancel_and_delete_active_task_when_delete_pressed(
+        self, qtbot, transcription_dao, transcription_segment_dao
+    ):
+        window = MainWindow(
+            TranscriptionService(transcription_dao, transcription_segment_dao),
+            fake_meeting_library_service,
+        )
+        qtbot.add_widget(window)
+
+        table_widget = self._get_tasks_table(window)
+        table_widget.selectRow(0)
+        transcription = table_widget.selected_transcriptions()[0]
+
+        with patch.object(window.transcriber_worker, "cancel_task") as cancel_task:
+            question_message_box_mock = self._press_delete(table_widget)
+
+        question_message_box_mock.assert_called_once()
+        cancel_task.assert_called_once_with(transcription.id_as_uuid)
+        assert table_widget.model().rowCount() == 0
+        window.close()
+
+    @pytest.mark.parametrize(
+        "transcription_dao", [[Transcription(status="in_progress")]], indirect=True
+    )
+    def test_should_keep_active_task_when_delete_is_not_confirmed(
+        self, qtbot, transcription_dao, transcription_segment_dao
+    ):
+        window = MainWindow(
+            TranscriptionService(transcription_dao, transcription_segment_dao),
+            fake_meeting_library_service,
+        )
+        qtbot.add_widget(window)
+
+        table_widget = self._get_tasks_table(window)
+        table_widget.selectRow(0)
+
+        with patch.object(window.transcriber_worker, "cancel_task") as cancel_task:
+            self._press_delete(table_widget, reply=QMessageBox.StandardButton.No)
+
+        cancel_task.assert_not_called()
+        assert table_widget.model().rowCount() == 1
+        window.close()
+
+    @pytest.mark.parametrize(
+        "transcription_dao",
+        [
+            [
+                Transcription(status="completed"),
+                Transcription(status="queued"),
+                Transcription(status="in_progress"),
+                Transcription(status="failed", error_message=_("Error")),
+            ]
+        ],
+        indirect=True,
+    )
+    def test_should_cancel_only_active_tasks_when_delete_pressed(
+        self, qtbot, transcription_dao, transcription_segment_dao
+    ):
+        window = MainWindow(
+            TranscriptionService(transcription_dao, transcription_segment_dao),
+            fake_meeting_library_service,
+        )
+        qtbot.add_widget(window)
+
+        table_widget = self._get_tasks_table(window)
+        table_widget.selectAll()
+        active_ids = {
+            transcription.id_as_uuid
+            for transcription in table_widget.selected_transcriptions()
+            if transcription.status in ("queued", "in_progress")
+        }
+
+        with patch.object(window.transcriber_worker, "cancel_task") as cancel_task:
+            self._press_delete(table_widget)
+
+        assert cancel_task.call_count == 2
+        assert {
+            canceled.args[0] for canceled in cancel_task.call_args_list
+        } == active_ids
+        assert table_widget.model().rowCount() == 0
+        window.close()
+
+    @pytest.mark.parametrize(
+        "transcription_dao", [[Transcription(status="in_progress")]], indirect=True
+    )
+    def test_should_drop_completion_of_running_task_deleted_with_delete_key(
+        self, qtbot, transcription_dao, transcription_segment_dao
+    ):
+        window = MainWindow(
+            TranscriptionService(transcription_dao, transcription_segment_dao),
+            fake_meeting_library_service,
+        )
+        qtbot.add_widget(window)
+
+        table_widget = self._get_tasks_table(window)
+        table_widget.selectRow(0)
+        transcription = table_widget.selected_transcriptions()[0]
+
+        # The queue worker is transcribing this task
+        window.transcriber_worker.current.task = FileTranscriptionTask(
+            transcription_options=TranscriptionOptions(),
+            file_transcription_options=FileTranscriptionOptions(),
+            model_path="",
+            uid=transcription.id_as_uuid,
+        )
+
+        self._press_delete(table_widget)
+
+        # Then the transcriber finishes it. Saving its segments would fail the
+        # foreign key of the deleted row, and PyQt aborts on an exception
+        # raised in a slot. Without a post-processing plugin the segments are
+        # saved in the slot itself, whatever the local settings enable.
+        with patch.object(
+            window.plugin_manager, "has_enabled_post_hooks", return_value=False
+        ), qtbot.capture_exceptions() as exceptions:
+            window.transcriber_worker.on_task_completed(
+                [Segment(start=0, end=1000, text="Bonjour")]
+            )
+
+        assert exceptions == []
+        assert transcription_dao.find_by_id(transcription.id) is None
+        window.close()
+
+    @staticmethod
+    def _task_for(transcription: Transcription) -> FileTranscriptionTask:
+        return FileTranscriptionTask(
+            transcription_options=TranscriptionOptions(),
+            file_transcription_options=FileTranscriptionOptions(),
+            model_path="",
+            uid=transcription.id_as_uuid,
+        )
+
+    @pytest.mark.parametrize(
+        "transcription_dao", [[Transcription(status="in_progress")]], indirect=True
+    )
+    def test_should_ignore_result_that_arrives_after_delete(
+        self, qtbot, transcription_dao, transcription_segment_dao
+    ):
+        window = MainWindow(
+            TranscriptionService(transcription_dao, transcription_segment_dao),
+            fake_meeting_library_service,
+        )
+        qtbot.add_widget(window)
+
+        table_widget = self._get_tasks_table(window)
+        table_widget.selectRow(0)
+        transcription = table_widget.selected_transcriptions()[0]
+
+        with patch.object(window.transcriber_worker, "cancel_task"):
+            self._press_delete(table_widget)
+
+        # The worker had already sent the result when the row was deleted
+        with patch.object(
+            window.plugin_manager, "has_enabled_post_hooks", return_value=False
+        ), qtbot.capture_exceptions() as exceptions:
+            window.on_task_completed(
+                self._task_for(transcription),
+                [Segment(start=0, end=1000, text="Bonjour")],
+            )
+            window.on_task_error(self._task_for(transcription), "Error")
+
+        assert exceptions == []
+        assert transcription_dao.find_by_id(transcription.id) is None
+        window.close()
+
+    @pytest.mark.parametrize(
+        "transcription_dao", [[Transcription(status="completed")]], indirect=True
+    )
+    def test_delete_key_deletes_metadata(
+        self, qtbot, transcription_dao, transcription_segment_dao, metadata_dir
+    ):
+        window = MainWindow(
+            TranscriptionService(transcription_dao, transcription_segment_dao),
+            fake_meeting_library_service,
+        )
+        qtbot.add_widget(window)
+
+        table_widget = self._get_tasks_table(window)
+        table_widget.selectRow(0)
+        transcription = table_widget.selected_transcriptions()[0]
+        metadata_cache.save_metadata(transcription.id, "whisper_cpp", {})
+
+        self._press_delete(table_widget)
+
+        assert metadata_cache.list_metadata(transcription.id) == []
+        window.close()
+
+    @pytest.mark.parametrize(
+        "transcription_dao", [[Transcription(status="in_progress")]], indirect=True
+    )
+    @pytest.mark.parametrize("outcome", ["completed", "error"])
+    def test_deletes_metadata_saved_after_delete(
+        self, qtbot, transcription_dao, transcription_segment_dao, metadata_dir, outcome
+    ):
+        window = MainWindow(
+            TranscriptionService(transcription_dao, transcription_segment_dao),
+            fake_meeting_library_service,
+        )
+        qtbot.add_widget(window)
+
+        table_widget = self._get_tasks_table(window)
+        table_widget.selectRow(0)
+        transcription = table_widget.selected_transcriptions()[0]
+
+        with patch.object(window.transcriber_worker, "cancel_task"):
+            self._press_delete(table_widget)
+
+        # The transcriber saved its metadata before it learned of the delete
+        metadata_cache.save_metadata(transcription.id, "openai_api", {})
+        task = self._task_for(transcription)
+        with patch.object(
+            window.plugin_manager, "has_enabled_post_hooks", return_value=False
+        ):
+            if outcome == "completed":
+                window.on_task_completed(task, [Segment(start=0, end=1000, text="Bonjour")])
+            else:
+                window.on_task_error(task, "Error")
+
+        assert metadata_cache.list_metadata(transcription.id) == []
+        window.close()
+
+    @pytest.mark.parametrize(
+        "transcription_dao", [[Transcription(status="canceled")]], indirect=True
+    )
+    def test_canceled_transcription_keeps_metadata_on_late_result(
+        self, qtbot, transcription_dao, transcription_segment_dao, metadata_dir
+    ):
+        window = MainWindow(
+            TranscriptionService(transcription_dao, transcription_segment_dao),
+            fake_meeting_library_service,
+        )
+        qtbot.add_widget(window)
+
+        transcription = self._get_tasks_table(window).transcription(
+            self._get_tasks_table(window).model().index(0, 0)
+        )
+        metadata_cache.save_metadata(transcription.id, "openai_api", {})
+
+        with patch.object(
+            window.plugin_manager, "has_enabled_post_hooks", return_value=False
+        ):
+            window.on_task_completed(self._task_for(transcription), [])
+
+        assert metadata_cache.list_metadata(transcription.id) == ["openai_api"]
+        window.close()
+
+    @pytest.mark.parametrize(
+        "transcription_dao", [[Transcription(status="canceled")]], indirect=True
+    )
+    def test_should_keep_canceled_transcription_canceled_on_late_result(
+        self, qtbot, transcription_dao, transcription_segment_dao
+    ):
+        service = TranscriptionService(transcription_dao, transcription_segment_dao)
+        window = MainWindow(service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+
+        transcription = self._get_tasks_table(window).transcription(
+            self._get_tasks_table(window).model().index(0, 0)
+        )
+
+        with patch.object(
+            window.plugin_manager, "has_enabled_post_hooks", return_value=False
+        ):
+            window.on_task_completed(
+                self._task_for(transcription),
+                [Segment(start=0, end=1000, text="Bonjour")],
+            )
+            window.on_task_error(self._task_for(transcription), "Error")
+
+        canceled = transcription_dao.find_by_id(transcription.id)
+        assert canceled.status == "canceled"
+        assert not canceled.error_message
+        assert service.get_transcription_segments(transcription.id_as_uuid) == []
+        window.close()
+
+    @pytest.mark.parametrize(
+        "transcription_dao", [[Transcription(status="canceled")]], indirect=True
+    )
+    def test_should_quit_on_complete_when_last_result_is_ignored(
+        self, qtbot, transcription_dao, transcription_segment_dao
+    ):
+        window = MainWindow(
+            TranscriptionService(transcription_dao, transcription_segment_dao),
+            fake_meeting_library_service,
+        )
+        qtbot.add_widget(window)
+
+        transcription = self._get_tasks_table(window).transcription(
+            self._get_tasks_table(window).model().index(0, 0)
+        )
+        window.quit_on_complete = True
+        window.pending_quit_task_uids.add(transcription.id_as_uuid)
+
+        with patch.object(window.system_tray, "quit") as quit_mock:
+            window.on_task_completed(self._task_for(transcription), [])
+
+        quit_mock.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "transcription_dao", [[Transcription(status="completed")]], indirect=True
+    )
+    @pytest.mark.parametrize("quitting", [False, True], ids=["async", "quitting"])
+    def test_viewer_closed_runs_plugin_hook(
+        self, qtbot, transcription_dao, transcription_segment_dao, quitting
+    ):
+        service = TranscriptionService(transcription_dao, transcription_segment_dao)
+        window = MainWindow(service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+        transcription = self._get_tasks_table(window).transcription(
+            self._get_tasks_table(window).model().index(0, 0)
+        )
+        window._quitting = quitting
+        calling_threads = []
+
+        with patch.object(
+            window.plugin_manager, "has_enabled_post_hooks", return_value=True
+        ), patch.object(
+            window.plugin_manager,
+            "run_on_viewer_closed",
+            side_effect=lambda *_: calling_threads.append(threading.current_thread()),
+        ) as run_mock:
+            window.on_transcription_viewer_closed(transcription.id_as_uuid, True)
+            qtbot.waitUntil(lambda: run_mock.call_count == 1)
+
+        closed_transcription, modified = run_mock.call_args[0]
+        assert closed_transcription.id == transcription.id
+        assert modified is True
+        assert (calling_threads[0] is threading.main_thread()) == quitting
+        window._quitting = False
+        window.close()
+
+    @pytest.mark.parametrize(
+        "transcription_dao", [[Transcription(status="completed")]], indirect=True
+    )
+    def test_viewer_closed_skips_hook_without_plugins_or_transcript(
+        self, qtbot, transcription_dao, transcription_segment_dao
+    ):
+        service = TranscriptionService(transcription_dao, transcription_segment_dao)
+        window = MainWindow(service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+        transcription = self._get_tasks_table(window).transcription(
+            self._get_tasks_table(window).model().index(0, 0)
+        )
+
+        with patch.object(
+            window.plugin_manager, "run_on_viewer_closed"
+        ) as run_mock:
+            with patch.object(
+                window.plugin_manager, "has_enabled_post_hooks", return_value=False
+            ):
+                window.on_transcription_viewer_closed(transcription.id_as_uuid, True)
+            with patch.object(
+                window.plugin_manager, "has_enabled_post_hooks", return_value=True
+            ):
+                # Deleted while its viewer was open
+                window.on_transcription_viewer_closed(uuid.uuid4(), True)
+
+        run_mock.assert_not_called()
+        window.close()
+
+    @pytest.mark.parametrize(
+        "transcription_dao", [[Transcription(status="in_progress")]], indirect=True
+    )
+    @pytest.mark.parametrize(
+        "has_post_hooks,quit_on_complete",
+        [
+            (False, False),  # saved directly
+            (True, True),  # plugin pipeline, run synchronously
+            (True, False),  # plugin pipeline, run on a background thread
+        ],
+        ids=["no-plugins", "plugins-sync", "plugins-async"],
+    )
+    def test_should_mark_task_failed_when_result_cannot_be_saved(
+        self,
+        qtbot,
+        transcription_dao,
+        transcription_segment_dao,
+        has_post_hooks,
+        quit_on_complete,
+    ):
+        service = TranscriptionService(transcription_dao, transcription_segment_dao)
+        window = MainWindow(service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+
+        transcription = self._get_tasks_table(window).transcription(
+            self._get_tasks_table(window).model().index(0, 0)
+        )
+        window.quit_on_complete = quit_on_complete
+        window.pending_quit_task_uids.add(transcription.id_as_uuid)
+
+        with patch.object(
+            window.plugin_manager, "has_enabled_post_hooks", return_value=has_post_hooks
+        ), patch.object(
+            transcription_segment_dao, "insert", side_effect=Exception("disk full")
+        ), patch.object(
+            window.system_tray, "quit"
+        ) as quit_mock, patch.object(
+            # Closing the window closes the database the test still reads
+            window, "close"
+        ), qtbot.capture_exceptions() as exceptions:
+            window.on_task_completed(
+                self._task_for(transcription),
+                [Segment(start=0, end=1000, text="Bonjour")],
+            )
+            qtbot.waitUntil(
+                lambda: transcription_dao.find_by_id(transcription.id).status
+                == "failed"
+            )
+
+        assert exceptions == []
+        failed = transcription_dao.find_by_id(transcription.id)
+        assert failed.error_message == "disk full"
+        assert service.get_transcription_segments(transcription.id_as_uuid) == []
+        assert quit_mock.call_count == (1 if quit_on_complete else 0)
+        window.close()
+
+    @pytest.mark.parametrize(
+        "transcription_dao", [[Transcription(status="canceled")]], indirect=True
+    )
+    def test_should_keep_task_canceled_while_plugins_ran_when_save_fails(
+        self, qtbot, transcription_dao, transcription_segment_dao
+    ):
+        window = MainWindow(
+            TranscriptionService(transcription_dao, transcription_segment_dao),
+            fake_meeting_library_service,
+        )
+        qtbot.add_widget(window)
+
+        transcription = self._get_tasks_table(window).transcription(
+            self._get_tasks_table(window).model().index(0, 0)
+        )
+
+        # Background plugin work reports the failed save after the cancel
+        window.on_task_save_failed(self._task_for(transcription), "disk full")
+
+        canceled = transcription_dao.find_by_id(transcription.id)
+        assert canceled.status == "canceled"
+        assert not canceled.error_message
+        window.close()
+
+    @pytest.mark.parametrize(
+        "transcription_dao", [[Transcription(status="in_progress")]], indirect=True
+    )
+    def test_should_mark_skipped_task_failed_when_result_cannot_be_saved(
+        self, qtbot, transcription_dao, transcription_segment_dao
+    ):
+        service = TranscriptionService(transcription_dao, transcription_segment_dao)
+        window = MainWindow(service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+
+        transcription = self._get_tasks_table(window).transcription(
+            self._get_tasks_table(window).model().index(0, 0)
+        )
+        task = self._task_for(transcription)
+        task.status = FileTranscriptionTask.Status.SKIPPED
+
+        with patch.object(
+            transcription_segment_dao, "insert", side_effect=Exception("disk full")
+        ):
+            window.on_task_completed(task, [Segment(start=0, end=1000, text="Bonjour")])
+
+        failed = transcription_dao.find_by_id(transcription.id)
+        assert failed.status == "failed"
+        assert failed.error_message == "disk full"
+        assert service.get_transcription_segments(transcription.id_as_uuid) == []
+        window.close()
+
+    @pytest.mark.parametrize(
+        "transcription_dao",
+        [
+            [
+                Transcription(status="completed", time_queued="2024-01-01T00:00:00"),
+                Transcription(status="completed", time_queued="2024-01-02T00:00:00"),
+            ]
+        ],
+        indirect=True,
+    )
+    def test_should_delete_selected_transcription_when_table_refreshes_during_confirmation(
+        self, qtbot, transcription_dao, transcription_segment_dao
+    ):
+        window = MainWindow(
+            TranscriptionService(transcription_dao, transcription_segment_dao),
+            fake_meeting_library_service,
+        )
+        qtbot.add_widget(window)
+
+        # Newest first (the default; the saved sort state may differ), so the
+        # older transcription is on the second row
+        table_widget = self._get_tasks_table(window)
+        table_widget.sortByColumn(
+            Column.TIME_QUEUED.value, Qt.SortOrder.DescendingOrder
+        )
+        table_widget.selectRow(1)
+        selected = table_widget.selected_transcriptions()[0]
+        assert selected.time_queued == "2024-01-01T00:00:00"
+        other = table_widget.transcription(table_widget.model().index(0, 0))
+
+        # A folder-watch file is found while the dialog is open, so every row
+        # moves down by one
+        found = Transcription(status="queued", time_queued="2024-01-03T00:00:00")
+
+        def add_transcription_and_confirm():
+            transcription_dao.insert(found)
+            table_widget.refresh_all()
+            return QMessageBox.StandardButton.Yes
+
+        with patch(
+            "PyQt6.QtWidgets.QMessageBox.exec",
+            side_effect=add_transcription_and_confirm,
+        ):
+            window.toolbar.clear_history_action.trigger()
+
+        assert transcription_dao.find_by_id(selected.id) is None
+        assert transcription_dao.find_by_id(other.id) is not None
+        assert transcription_dao.find_by_id(found.id) is not None
+        assert table_widget.model().rowCount() == 2
+        window.close()
+
+    @pytest.mark.parametrize(
+        "transcription_dao",
+        [[Transcription(status="queued")], [Transcription(status="in_progress")]],
+        ids=["queued", "in_progress"],
+        indirect=True,
+    )
+    def test_should_cancel_and_delete_active_task_with_clear_history_action(
+        self, qtbot, transcription_dao, transcription_segment_dao
+    ):
+        window = MainWindow(
+            TranscriptionService(transcription_dao, transcription_segment_dao),
+            fake_meeting_library_service,
+        )
+        qtbot.add_widget(window)
+
+        table_widget = self._get_tasks_table(window)
+        table_widget.selectRow(0)
+        transcription = table_widget.selected_transcriptions()[0]
+
+        assert window.toolbar.clear_history_action.isEnabled()
+
+        with patch.object(
+            window.transcriber_worker, "cancel_task"
+        ) as cancel_task, patch(
+            "PyQt6.QtWidgets.QMessageBox.exec",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            window.toolbar.clear_history_action.trigger()
+
+        cancel_task.assert_called_once_with(transcription.id_as_uuid)
+        assert table_widget.model().rowCount() == 0
+        window.close()
+
     @pytest.mark.parametrize("transcription_dao", [mock_transcriptions], indirect=True)
     def test_should_open_transcription_viewer_when_menu_action_is_clicked(
         self, qtbot, transcription_dao, transcription_segment_dao
@@ -733,6 +1524,53 @@ class TestMainWindow:
         assert window.transcription_viewer_widget is not None
 
         window.close()
+
+    def _open_completed_transcription_viewer(self, window: MainWindow):
+        table_widget = self._get_tasks_table(window)
+        for i in range(table_widget.model().rowCount()):
+            if self._get_status(table_widget, i) == "completed":
+                table_widget.selectRow(i)
+                break
+        window.toolbar.open_transcript_action.trigger()
+        return window.transcription_viewer_widget
+
+    @pytest.mark.parametrize("transcription_dao", [mock_transcriptions], indirect=True)
+    def test_should_delete_transcription_viewer_when_closed(
+        self, qtbot, transcription_dao, transcription_segment_dao
+    ):
+        window = MainWindow(
+            TranscriptionService(transcription_dao, transcription_segment_dao),
+            fake_meeting_library_service,
+        )
+        qtbot.add_widget(window)
+
+        viewer = self._open_completed_transcription_viewer(window)
+        viewer.close()
+
+        # A closed viewer left alive keeps its media player around until
+        # exit, where PyQt's cleanup segfaults on it
+        qtbot.waitUntil(lambda: sip.isdeleted(viewer))
+
+        window.close()
+
+    @pytest.mark.parametrize("transcription_dao", [mock_transcriptions], indirect=True)
+    def test_should_delete_open_transcription_viewers_when_closed(
+        self, qtbot, transcription_dao, transcription_segment_dao
+    ):
+        window = MainWindow(
+            TranscriptionService(transcription_dao, transcription_segment_dao),
+            fake_meeting_library_service,
+        )
+        qtbot.add_widget(window)
+
+        first_viewer = self._open_completed_transcription_viewer(window)
+        second_viewer = self._open_completed_transcription_viewer(window)
+
+        window.close()
+
+        assert sip.isdeleted(first_viewer)
+        assert sip.isdeleted(second_viewer)
+        assert window.transcription_viewer_widget is None
 
     @pytest.mark.parametrize("transcription_dao", [mock_transcriptions], indirect=True)
     def test_should_have_open_transcript_action_disabled_with_no_rows_selected(
@@ -887,10 +1725,8 @@ class TestMainWindow:
         window.close()
 
     @staticmethod
-    def _import_file_and_start_transcription(
-        window: MainWindow, long_audio: bool = False
-    ):
-        default_prefs = FileTranscriptionPreferences(
+    def _default_file_transcription_preferences() -> FileTranscriptionPreferences:
+        return FileTranscriptionPreferences(
             language=None,
             task=Task.TRANSCRIBE,
             model=TranscriptionModel(
@@ -905,6 +1741,12 @@ class TestMainWindow:
             llm_model="",
             output_formats={OutputFormat.TXT},
         )
+
+    @staticmethod
+    def _import_file_and_start_transcription(
+        window: MainWindow, long_audio: bool = False
+    ):
+        default_prefs = TestMainWindow._default_file_transcription_preferences()
 
         with patch(
             "PyQt6.QtWidgets.QFileDialog.getOpenFileNames"
@@ -952,3 +1794,82 @@ class TestMainWindow:
     def _get_toolbar_action(window: MainWindow, text: str):
         toolbar: QToolBar = window.findChild(QToolBar)
         return [action for action in toolbar.actions() if action.text() == text][0]
+
+
+class TestMainWindowFolderWatch:
+    def test_should_store_new_file_path_after_folder_watch_move(
+        self, qtbot: QtBot, db, transcription_service, tmp_path
+    ):
+        """The transcription must point at the moved file, so audio still plays."""
+        window = MainWindow(transcription_service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+
+        input_directory = tmp_path / "input"
+        output_directory = tmp_path / "output"
+        input_directory.mkdir()
+        output_directory.mkdir()
+
+        input_path = input_directory / "whisper-french.mp3"
+        shutil.copy(get_test_asset("whisper-french.mp3"), input_path)
+
+        task = FileTranscriptionTask(
+            transcription_options=TranscriptionOptions(),
+            file_transcription_options=FileTranscriptionOptions(
+                file_paths=[str(input_path)]
+            ),
+            model_path="",
+            file_path=str(input_path),
+            original_file_path=str(input_path),
+            output_directory=str(output_directory),
+            source=FileTranscriptionTask.Source.FOLDER_WATCH,
+        )
+        transcription_service.create_transcription(task)
+
+        # The transcriber moves the file and updates the task before completing.
+        moved_path = output_directory / "whisper-french.mp3"
+        shutil.move(input_path, moved_path)
+        task.file_path = str(moved_path)
+
+        window.on_task_completed(task, [])
+
+        transcription = transcription_service.transcription_dao.find_by_id(
+            str(task.uid)
+        )
+        assert transcription.file == str(moved_path)
+
+        window.close()
+
+
+class TestMainWindowUrlImport:
+    def test_should_store_downloaded_audio_not_extracted_speech(
+        self, qtbot: QtBot, db, transcription_service, tmp_path
+    ):
+        """The speech file is deleted after completion, so the transcription
+        has to keep pointing at the downloaded audio."""
+        window = MainWindow(transcription_service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+
+        downloaded_path = tmp_path / "audio.wav"
+        speech_path = tmp_path / "audio_speech.mp3"
+        task = FileTranscriptionTask(
+            transcription_options=TranscriptionOptions(extract_speech=True),
+            file_transcription_options=FileTranscriptionOptions(),
+            model_path="",
+            url="https://example.com/audio.mp3",
+            source=FileTranscriptionTask.Source.URL_IMPORT,
+        )
+        transcription_service.create_transcription(task)
+
+        # Download, then speech extraction, update the task before completing.
+        task.original_file_path = str(downloaded_path)
+        task.file_path = str(speech_path)
+
+        window.on_task_completed(task, [])
+
+        transcription = transcription_service.transcription_dao.find_by_id(
+            str(task.uid)
+        )
+        assert transcription.file == str(downloaded_path)
+        assert transcription.name == "audio"
+
+        window.close()

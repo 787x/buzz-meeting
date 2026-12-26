@@ -6,12 +6,7 @@
 > [!IMPORTANT]
 > **当前版本是 Preview。**
 >
-> Windows 系统声音和应用声音已经可以直接在 Live Recording 中使用；大量 Meeting / Summary / Export 后端能力也已经实现。
-> 但“一键开始会议 → 自动保存会议 → 会后转写 → AI Notes → 导出会议纪要”的完整 GUI 工作流目前还没有全部接通。
->
-> 本 README 会明确区分：当前安装后可以直接使用的功能、已实现但尚未接入 GUI 的能力，以及下一阶段正在产品化的功能。
-
----
+> Live Recording 提供单源实时转写。New Meeting 是独立会议入口，已接入录音保存、会后处理和纪要操作。真实设备、模型与安装包的完整流程仍需验证。
 
 ## 为什么有这个项目？
 
@@ -51,106 +46,11 @@ AI Notes
 
 ## 当前版本状态
 
-当前已验证基线：
+开发基线为 Buzz 1.4.6，合入上游 67db33ed。详见[整合说明](docs/meeting/BASELINE.md)。主要交付平台为 Windows x64。
 
-```text
-953eb9fe5c3c39178300f7b39db2557676f31a34
-```
+## Windows Preview 安装
 
-当前应用版本：
-
-```text
-1.4.5
-```
-
-当前重点平台：
-
-```text
-Windows 11 x64
-```
-
-### 当前安装后可以直接使用
-
-| 功能 | 状态 | 说明 |
-| --- | --- | --- |
-| Buzz 原有文件 / 音视频转写 | ✅ | 保留上游 Buzz 的主要转写能力 |
-| 麦克风实时转写 | ✅ | Live Recording |
-| Windows 系统声音实时转写 | ✅ | 可直接捕获默认系统输出 |
-| Windows 应用声音实时转写 | ✅ | 可选择支持的应用作为音频来源 |
-| 实时转写模型选择 | ✅ | 复用 Buzz 现有模型体系 |
-| Meeting Library | 🟡 | 已有基础列表和打开详情能力 |
-| Meeting Detail | 🟡 | 已有会议信息、音轨、最终转写和 Speaker Review |
-| Speaker Review UI | ✅ / 条件可用 | 对已经存在 speaker-review 数据的会议可进行整理 |
-
-### 当前尚未完整接入 GUI
-
-| 能力 | Backend | GUI |
-| --- | ---: | ---: |
-| Reliable `MeetingRecorder` | ✅ | ❌ 尚未和 Live Recording 串成一键 Meeting Mode |
-| Durable Meeting Storage | ✅ | 🟡 读取路径已有，正常用户创建链路未完整接通 |
-| Final Transcription | ✅ | 🟡 read path 已接，完整自动触发流程未产品化 |
-| Speaker diarization / mapping | ✅ | 🟡 review UI 已有，完整自动会议流程未产品化 |
-| Structured `MeetingSummary` | ✅ | ❌ |
-| OpenAI-compatible summary provider | ✅ | ❌ |
-| Manual AI Round Trip | ✅ | ❌ |
-| Strict structured-response import | ✅ | ❌ |
-| Tolerant structured-response repair | ✅ | ❌ |
-| DOCX meeting minutes | ✅ | ❌ |
-| Markdown meeting minutes | ✅ | ❌ |
-| TXT meeting minutes | ✅ | ❌ |
-
-因此请不要把当前 Preview 理解为最终的一键 Meeting Assistant。
-
----
-
-# 安装
-
-## Windows Preview Release
-
-从 GitHub **Releases** 下载 Windows 安装文件。
-
-当前 Windows installer 使用 Inno Setup 的分卷安装格式，因此一个 Release 可能包含：
-
-```text
-Buzz-1.4.5-windows.exe
-Buzz-1.4.5-windows-1.bin
-Buzz-1.4.5-windows-2.bin
-```
-
-### 必须下载全部分卷
-
-把所有文件放在**同一个文件夹**：
-
-```text
-Downloads/
-├── Buzz-1.4.5-windows.exe
-├── Buzz-1.4.5-windows-1.bin
-└── Buzz-1.4.5-windows-2.bin
-```
-
-然后双击：
-
-```text
-Buzz-1.4.5-windows.exe
-```
-
-不要重命名 `.bin` 文件，也不要把它们移动到不同目录。
-
-安装完成后可以直接从：
-
-```text
-开始菜单 → Buzz
-```
-
-启动。
-
-安装过程中如果勾选：
-
-```text
-Create a desktop icon
-```
-
-也会创建桌面快捷方式。
+从本项目 Releases 选择已发布版本。旧版 1.4.5 如附带分卷，需要将同一版本的 EXE 和全部 BIN 放在同一目录。新版使用 CPU 版 Torch，CUDA 可选。
 
 ### Windows SmartScreen
 
@@ -229,146 +129,11 @@ durable Meeting
 
 模式。
 
-也就是说，虽然底层已经存在 MeetingRecorder 和 separate-track meeting architecture，当前 Preview 的普通用户界面还没有把这些组件组合成最终的 Meeting Mode。
+## 会议记录与整理
 
----
-
-# Meetings
-
-## Meeting Library
-
-当前 Meeting Library 用于浏览已经持久化的 meeting data。
-
-当前主要展示：
-
-- Date
-- Duration
-- Source
-- Meeting Status
-- Audio Status
-
-支持选择会议并打开 Meeting Detail。
-
-当前还没有完整实现搜索、高级筛选、Notes / Summary 状态和完整 artifact management。
-
-## Meeting Detail
-
-当前 Meeting Detail 包含：
-
-### Meeting
-
-会议基础信息，例如 Date / Start、Duration、Remote source、Meeting state 和 Audio status。
-
-### Audio Tracks
-
-显示已经保存的 meeting track 状态。
-
-### Final Transcript
-
-显示已经存在的 final-transcription generation 和最终文本。
-
-### Speaker Review
-
-当前 Speaker Review UI 已支持：
-
-- Rename speaker
-- Add speaker
-- Merge speakers
-- Preview speaker audio
-- Assign word to speaker
-- Explicitly unassign
-- Clear override
-- Mark review complete
-
----
-
-# AI 会议纪要
-
-## 当前状态
-
-项目已经实现 provider-independent 的结构化 `MeetingSummary` domain。
-
-摘要结构可以包含：
-
-- Title
-- Summary
-- Participants
-- Topics
-- Decisions
-- Action Items
-- Open Questions
-- Risks
-- Source timestamps
-- Schema / prompt version
-- Source-generation provenance
-- Speaker-review provenance
-
-同时已经存在 OpenAI-compatible provider 和 Manual AI Round Trip 所需的 request / import / validation 基础设施。
-
-**但是当前安装版还没有把这些能力接入 Meeting Detail GUI。**
-
-因此目前不会看到完整的：
-
-```text
-Generate AI Notes
-```
-
-或：
-
-```text
-Use another AI assistant
-```
-
-用户入口。
-
-## Manual AI Round Trip 的目标体验
-
-未来不要求用户理解内部 JSON / repository / provider protocol。
-
-目标 UI 是：
-
-```text
-Step 1
-[ Copy AI Request ]
-
-把内容交给任意支持长文本的 AI 助手
-
-Step 2
-[ Paste AI Response ]
-
-[ Import ]
-```
-
-导入时复用同一套结构化 `MeetingSummary` schema 和 validation。
-
----
-
-# Meeting Minutes
-
-Meeting Minutes backend 已支持三种输出：
-
-```text
-DOCX
-Markdown
-TXT
-```
-
-结构化纪要可以包含 Summary、Participants、Topics、Decisions、Action Items、Open Questions 和 Risks。
-
-当前缺少的是普通用户 GUI，例如：
-
-```text
-[ Export Meeting Minutes ]
-
-Format:
-○ DOCX
-○ Markdown
-○ TXT
-```
-
-因此当前 Preview 中看不到对应导出按钮，并不是 writer 尚未实现，而是 UI wiring 尚未完成。
-
----
+- 通过 New Meeting 选择远端音源和模型，使用 Start Meeting 开始，End & Save 结束。会议模式保留麦克风和远端音轨。结束后用 Open Meeting 或 Meetings 查看详情。
+- Meeting Detail 展示音轨和最终转写状态。会后转写可产生词级时间戳。说话人生成是显式操作，审核支持命名、合并、逐词指派和预听。普通文件的说话人编辑与会议审核分别保存。
+- AI Notes 提供 Copy AI Request 和 Import AI Response。使用外部 AI 前请核对要分享的内容。也可配置 OpenAI 兼容服务后主动生成。Export Minutes 可将选中的已保存版本导出为 Markdown、TXT 或 DOCX。
 
 # 架构
 
@@ -469,64 +234,11 @@ AI 生成的内容属于派生层。重新生成摘要或会议纪要不应修�
 
 ---
 
-# 开发状态
+# 开发阶段
 
-原始 Meeting technical roadmap 包含：
-
-```text
-M0  Fork foundation
-M1  Live Recording foundations
-M2  Windows meeting audio
-M3  Meeting recording
-M4  Meeting domain
-M5  Final transcription
-M6  Speaker diarization
-M7  Meeting Library
-M8  Structured Summary
-M9  Manual AI Round Trip
-M10 Meeting Minutes
-M11 Release hardening
-```
-
-技术 roadmap 已推进到 PR28 Windows packaging。
-
-之后继续完成了多项 stability hardening，包括 Windows network-test hermeticity、subprocess lifecycle hardening、WhisperFileTranscriber startup / cancellation race fix、plugin `sys.path` isolation、CTC Windows diagnostics hardening、persistent user-data test sandbox、default QSettings cross-test isolation，以及 Windows audio lifecycle / pipe-race audit。
-
-当前重点已经从“继续增加 backend”转向：
-
-> **Meeting Productization — 把已经存在的能力接成普通用户真正可以完成的端到端会议工作流。**
-
----
-
-# 下一阶段
-
-当前最高优先级不是增加新的 summary schema 或 exporter，而是完成：
-
-```text
-New Meeting
-    ↓
-选择 microphone + system/application audio
-    ↓
-Start Meeting
-    ↓
-durable recording + live transcription
-    ↓
-Stop Meeting
-    ↓
-Meeting 自动进入 Library
-    ↓
-Final Transcription
-    ↓
-Speaker Review
-    ↓
-AI Notes
-    ↓
-Meeting Minutes Export
-```
-
-具体 PR scope 会继续按小步、可审查、可验证的方式冻结。
-
----
+1. 同步上游并统一工程基线（#54、#55）。
+2. 完善会议录制、会后转写、说话人整理和异常恢复的完整流程。
+3. 完善 AI 纪要、历史会议管理、导出和正式版交付。
 
 # 从源码运行
 
@@ -535,12 +247,12 @@ Meeting Minutes Export
 当前项目 Python 版本要求：
 
 ```text
-Python >= 3.12, < 3.13
+Python >= 3.13, < 3.14
 ```
 
-推荐使用 Git、Python 3.12、`uv` 和 FFmpeg。
+推荐使用 Git、Python 3.13、`uv` 和 FFmpeg。
 
-Windows 原生构建还需要对应的 Visual Studio / MSVC build tools、CMake、Git Bash 和 Vulkan SDK。
+Windows 原生构建还需要对应的 Visual Studio / MSVC build tools、CMake、Git Bash、GNU Make、Vulkan SDK 和 Inno Setup 6。
 
 ## Clone
 
@@ -558,7 +270,8 @@ git submodule update --init --recursive
 ## 安装依赖
 
 ```bash
-uv sync
+uv sync --locked
+uv run --locked python scripts/build_ctc_forced_aligner.py
 ```
 
 ## 运行开发版
@@ -582,21 +295,12 @@ Windows installer 使用仓库的 `bundle_windows` target。
 
 ```bash
 git submodule update --init --recursive
-uv sync
+uv sync --locked
 cp -r ./dll_backup ./buzz/
-uv run make bundle_windows
+uv run --locked make bundle_windows
 ```
 
-成功后生成类似：
-
-```text
-dist/
-├── Buzz-1.4.5-windows.exe
-├── Buzz-1.4.5-windows-1.bin
-└── Buzz-1.4.5-windows-2.bin
-```
-
-具体 `.bin` 数量可能随 bundle 大小变化。
+预期安装程序为 dist/Buzz-1.4.6-windows.exe。建议在干净的独立工作树构建。
 
 ## CTC packaging 状态
 
@@ -625,17 +329,7 @@ git reset
 
 # 当前已知限制
 
-1. **Live Recording 还不是一键 Meeting Mode。**
-2. 当前 Live Recording 一次选择一个 audio source。
-3. 麦克风 + remote/system/application 双轨会议录音 backend 已存在，但尚未完整接入普通 GUI。
-4. Live Recording 不会自动把一次实时转写变成完整 durable Meeting。
-5. AI Notes backend 已存在，但当前 Meeting Detail 没有生成 / 展示入口。
-6. Manual AI Round Trip backend 已存在，但 GUI 尚未接入。
-7. DOCX / Markdown / TXT Meeting Minutes writer 已存在，但 GUI 尚未接入。
-8. Meeting Library / Detail 仍处在 productization 阶段。
-9. 当前公开安装包以 Windows x64 为主要目标。
-
----
+Live Recording 仅支持单个来源。会议双轨捕获需要 Windows 原生助手及可用的音频设备。模型、说话人依赖和可选 GPU 组件需要单独验证。升级前请备份数据库和会议资料目录。
 
 # 项目文档
 

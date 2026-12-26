@@ -1,3 +1,4 @@
+import json
 import os
 from datetime import datetime
 from sqlite3 import Connection
@@ -55,9 +56,9 @@ def copy_transcriptions_from_json_to_sqlite(conn: Connection):
                     """
                     INSERT INTO transcription_segment (
                         end_time, start_time, text, translation,
-                        transcription_id, speaker
+                        transcription_id, speaker, metadata
                     )
-                    VALUES (?, ?, ?, ?, ?, ?);
+                    VALUES (?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         segment.end,
@@ -66,10 +67,16 @@ def copy_transcriptions_from_json_to_sqlite(conn: Connection):
                         segment.translation,
                         transcription_id,
                         getattr(segment, "speaker", ""),
+                        json.dumps(
+                            getattr(segment, "metadata", []),
+                            ensure_ascii=False,
+                        ),
                     ),
                 )
-        # os.remove(cache.tasks_list_file_path)
         conn.commit()
+        # The cached tasks have no uid, so importing them again on the next
+        # start would add every one of them a second time
+        os.remove(cache.tasks_list_file_path)
 
 
 def run_sqlite_migrations(db: Connection):

@@ -1,9 +1,7 @@
 import json
 import logging
 from dataclasses import dataclass
-import os
 import subprocess
-import sys
 import threading
 import time
 from collections import deque
@@ -11,35 +9,16 @@ from typing import Optional
 
 import numpy as np
 
+from buzz.ffmpeg_utils import audio_stream_duration, find_ffmpeg, find_ffprobe
 from buzz.pip_utils import subprocess_hide_window_kwargs
 
 
-def _find_ffmpeg() -> str:
-    import shutil
-    path = shutil.which("ffmpeg")
-    if path:
-        return path
-    for name in ("ffmpeg", "ffmpeg.exe"):
-        p = os.path.join(getattr(sys, "_MEIPASS", ""), name)
-        if os.path.exists(p):
-            return p
-    return "ffmpeg"
-
-
-def _find_ffprobe() -> str:
-    import shutil
-    path = shutil.which("ffprobe")
-    if path:
-        return path
-    for name in ("ffprobe", "ffprobe.exe"):
-        p = os.path.join(getattr(sys, "_MEIPASS", ""), name)
-        if os.path.exists(p):
-            return p
-    return "ffprobe"
+_find_ffmpeg = find_ffmpeg
+_find_ffprobe = find_ffprobe
 
 
 def probe_video(file_path: str) -> dict:
-    """Returns dict with duration_ms, fps, width, height, has_video."""
+    """Returns dict with duration_ms, fps, width, height, has_video, video_stream_index, audio_duration_s."""
     ffprobe = _find_ffprobe()
     result = subprocess.run(
         [ffprobe, "-v", "quiet", "-print_format", "json",
@@ -52,13 +31,34 @@ def probe_video(file_path: str) -> dict:
     duration_s = float(info.get("format", {}).get("duration", 0) or 0)
     width = height = 0
     fps = 25.0
-    has_video = False
+    video_stream_index = None
 
-    for stream in info.get("streams", []):
+    # Stable ordering keeps the first playable track as the fallback and
+    # preserves the original stream index when ffprobe omits it.
+    streams = sorted(
+        enumerate(info.get("streams", [])),
+        key=lambda item: bool((item[1].get("disposition") or {}).get("default")),
+        reverse=True,
+    )
+    for index, stream in streams:
         if stream.get("codec_type") == "video":
-            has_video = True
+            disposition = stream.get("disposition") or {}
+            if any(disposition.get(flag) for flag in ("attached_pic", "timed_thumbnails", "still_image")):
+                continue
+            video_stream_index = int(stream.get("index", index))
             width = int(stream.get("width", 0))
             height = int(stream.get("height", 0))
+            # FFmpeg rotates frames before applying the reader's output size.
+            # Use display dimensions so portrait recordings are not stretched.
+            rotation = next(
+                (data["rotation"] for data in stream.get("side_data_list", []) if "rotation" in data),
+                stream.get("tags", {}).get("rotate", 0),
+            )
+            try:
+                if float(rotation) % 180 == 90:
+                    width, height = height, width
+            except (TypeError, ValueError):
+                pass
             rfr = stream.get("r_frame_rate", "25/1")
             try:
                 n, d = rfr.split("/")
@@ -74,7 +74,10 @@ def probe_video(file_path: str) -> dict:
         "fps": fps,
         "width": width,
         "height": height,
-        "has_video": has_video,
+        "has_video": video_stream_index is not None,
+        "video_stream_index": video_stream_index,
+        # For sizing the decoded audio, so its decoder need not probe again
+        "audio_duration_s": audio_stream_duration(info),
     }
 
 
@@ -86,6 +89,7 @@ class _VideoParams:
     fps: float
     frame_size: int
     start_ms: float
+    stream_index: Optional[int]
 
 
 class FfmpegFrameReader:
@@ -96,7 +100,8 @@ class FfmpegFrameReader:
 
     MAX_BUFFER = 60
 
-    def __init__(self, file_path: str, width: int, height: int, fps: float, start_ms: int = 0):
+    def __init__(self, file_path: str, width: int, height: int, fps: float,
+                 start_ms: int = 0, *, stream_index: Optional[int] = None):
         self._params = _VideoParams(
             file_path=file_path,
             width=width,
@@ -104,6 +109,7 @@ class FfmpegFrameReader:
             fps=fps,
             frame_size=width * height * 3,
             start_ms=float(start_ms),
+            stream_index=stream_index,
         )
 
         self._lock = threading.Lock()
@@ -126,6 +132,11 @@ class FfmpegFrameReader:
             ffmpeg,
             "-ss", str(self._params.start_ms / 1000.0),
             "-i", self._params.file_path,
+        ]
+        # Without a mapping, FFmpeg may pick a larger track than the one probed.
+        if self._params.stream_index is not None:
+            cmd.extend(["-map", f"0:{self._params.stream_index}"])
+        cmd += [
             "-f", "rawvideo",
             "-pix_fmt", "rgb24",
             "-s", f"{self._params.width}x{self._params.height}",
@@ -219,6 +230,9 @@ class _VideoInfo:
     width: int
     height: int
     has_video: bool
+    # None if the file could not be probed
+    audio_duration_s: Optional[float] = None
+    video_stream_index: Optional[int] = None
 
 
 class FfmpegVideoPlayer:
@@ -241,6 +255,8 @@ class FfmpegVideoPlayer:
                 width=info["width"],
                 height=info["height"],
                 has_video=info["has_video"] and info["width"] > 0 and info["height"] > 0,
+                audio_duration_s=info["audio_duration_s"],
+                video_stream_index=info["video_stream_index"],
             )
         except Exception:
             logging.warning("FfmpegVideoPlayer: probe failed for %s", file_path, exc_info=True)
@@ -266,12 +282,18 @@ class FfmpegVideoPlayer:
     def has_video(self) -> bool:
         return self._info.has_video
 
+    @property
+    def audio_duration_s(self) -> Optional[float]:
+        """Duration of the audio stream, 0 if unknown, or None if the probe failed."""
+        return self._info.audio_duration_s
+
     def start(self, position_ms: int = 0):
         if self._reader:
             self._reader.stop()
         if self._info.has_video:
             self._reader = FfmpegFrameReader(
-                self._file_path, self._info.width, self._info.height, self._info.fps, position_ms
+                self._file_path, self._info.width, self._info.height, self._info.fps, position_ms,
+                stream_index=self._info.video_stream_index,
             )
 
     def seek(self, position_ms: int):

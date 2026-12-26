@@ -356,7 +356,7 @@ def test_valid_sha_build_runs_in_resolved_worktree(release_repo):
     dist.mkdir()
     shutil.copy2(
         Path(os.environ["SystemRoot"]) / "System32" / "where.exe",
-        dist / "Buzz-1.4.5-windows.exe",
+        dist / "Buzz-1.4.6-windows.exe",
     )
     controlled_path = controlled_environment(tools=tools)["PATH"]
     for name in ("uv", "make", "cmake", "iscc"):

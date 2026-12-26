@@ -4,14 +4,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from pytestqt.qtbot import QtBot
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QFrame
+from PyQt6.QtCore import QSignalBlocker, Qt
+from PyQt6.QtWidgets import QAbstractItemView, QFrame, QTextEdit
 
 from buzz.locale import _
 from buzz.db.entity.transcription import Transcription
 from buzz.db.entity.transcription_segment import TranscriptionSegment
 from buzz.model_loader import ModelType, WhisperModelSize
-from buzz.transcriber.transcriber import Task
+from buzz.transcriber.transcriber import Segment, Task
 from buzz.widgets.transcription_viewer.transcription_view_mode_tool_button import (
     TranscriptionViewModeToolButton,
     ViewMode
@@ -27,6 +27,7 @@ from buzz.widgets.transcription_viewer.transcription_resizer_widget import (
     TranscriptionWorker,
 )
 from tests.audio import test_audio_path
+from tests.transcriptions import all_transcription_ids
 
 
 class TestTranscriptionViewerWidget:
@@ -84,8 +85,90 @@ class TestTranscriptionViewerWidget:
         editor.model().setData(editor.model().index(0, 3), "Biens")
         widget.close()
 
+    def test_viewer_closed_reports_unmodified_transcript(
+            self, qtbot, transcription, transcription_service, shortcuts
+    ):
+        widget = TranscriptionViewerWidget(
+            transcription, transcription_service, shortcuts
+        )
+        qtbot.add_widget(widget)
+        closed = MagicMock()
+        widget.viewer_closed.connect(closed)
+
+        widget.close()
+        # A second close, as on quit, does not report it again
+        widget.close()
+
+        closed.assert_called_once_with(transcription.id_as_uuid, False)
+
+    def test_viewer_closed_reports_edited_transcript(
+            self, qtbot, transcription, transcription_service, shortcuts
+    ):
+        widget = TranscriptionViewerWidget(
+            transcription, transcription_service, shortcuts
+        )
+        qtbot.add_widget(widget)
+        closed = MagicMock()
+        widget.viewer_closed.connect(closed)
+
+        editor = widget.findChild(TranscriptionSegmentsEditorWidget)
+        editor.model().setData(editor.model().index(0, 3), "Biens")
+        widget.close()
+
+        closed.assert_called_once_with(transcription.id_as_uuid, True)
+
+    def test_viewer_close_saves_the_cell_being_edited(
+            self, qtbot, transcription, transcription_service, shortcuts
+    ):
+        widget = TranscriptionViewerWidget(
+            transcription, transcription_service, shortcuts
+        )
+        qtbot.add_widget(widget)
+        widget.show()
+        closed = MagicMock()
+        widget.viewer_closed.connect(closed)
+
+        editor = widget.findChild(TranscriptionSegmentsEditorWidget)
+        index = editor.model().index(0, 3)
+        editor.setCurrentIndex(index)
+        editor.edit(index)
+        assert editor.state() == QAbstractItemView.State.EditingState
+        [cell_editor] = editor.viewport().findChildren(
+            QTextEdit, options=Qt.FindChildOption.FindDirectChildrenOnly
+        )
+        cell_editor.setPlainText("Typed before closing")
+        widget.close()
+
+        closed.assert_called_once_with(transcription.id_as_uuid, True)
+        segments = transcription_service.get_transcription_segments(
+            transcription.id_as_uuid
+        )
+        assert "Typed before closing" in [segment.text for segment in segments]
+
+    @pytest.mark.parametrize("saved_over_this_transcript", [True, False])
+    def test_viewer_closed_after_a_tool_saved(
+            self, qtbot, transcription, transcription_service, shortcuts,
+            saved_over_this_transcript,
+    ):
+        widget = TranscriptionViewerWidget(
+            transcription, transcription_service, shortcuts
+        )
+        qtbot.add_widget(widget)
+        closed = MagicMock()
+        widget.viewer_closed.connect(closed)
+
+        # The resize or speaker identification tool saved over this
+        # transcript, or as a new one
+        widget._on_dialog_saved(
+            transcription.id_as_uuid if saved_over_this_transcript else uuid.uuid4()
+        )
+
+        closed.assert_called_once_with(
+            transcription.id_as_uuid, saved_over_this_transcript
+        )
+
     def test_should_resize_segment_text(self, qtbot, transcription, transcription_service):
-        transcription_service.update_transcription_as_completed = MagicMock()
+        transcription_service.copy_transcription_with_segments = MagicMock(return_value=uuid.uuid4())
 
         widget = TranscriptionResizerWidget(transcription, transcription_service)
         widget.target_chars_spin_box.setValue(5)
@@ -94,13 +177,12 @@ class TestTranscriptionViewerWidget:
 
         widget.on_resize_button_clicked()
 
-        transcription_service.update_transcription_as_completed.assert_called_once()
+        transcription_service.copy_transcription_with_segments.assert_called_once()
 
         widget.close()
 
     def test_should_extend_segment_endings(self, qtbot, transcription, transcription_service):
-        transcription_service.update_transcription_as_completed = MagicMock()
-        transcription_service.copy_transcription = MagicMock(return_value=uuid.uuid4())
+        transcription_service.copy_transcription_with_segments = MagicMock(return_value=uuid.uuid4())
 
         mock_signal = MagicMock()
 
@@ -115,18 +197,15 @@ class TestTranscriptionViewerWidget:
 
         widget.on_extend_button_clicked()
 
-        # Verify a new transcription is created
-        transcription_service.copy_transcription.assert_called_once_with(transcription.id_as_uuid)
-
-        # Verify segments are updated
-        transcription_service.update_transcription_as_completed.assert_called_once()
+        # Verify a new transcription is created with the extended segments
+        transcription_service.copy_transcription_with_segments.assert_called_once()
 
         # Verify signal is emitted
         mock_signal.emit.assert_called_once()
 
         # Verify segments are extended correctly
-        call_args = transcription_service.update_transcription_as_completed.call_args
-        new_transcript_id, segments = call_args[0]
+        call_args = transcription_service.copy_transcription_with_segments.call_args
+        original_id, segments = call_args[0]
 
         # Original segments: (40, 299, "Bien"), (299, 329, "venue dans")
         # With 0.2s (200ms) extension:
@@ -141,8 +220,7 @@ class TestTranscriptionViewerWidget:
         widget.close()
 
     def test_extend_with_invalid_input_uses_default(self, qtbot, transcription, transcription_service):
-        transcription_service.update_transcription_as_completed = MagicMock()
-        transcription_service.copy_transcription = MagicMock(return_value=uuid.uuid4())
+        transcription_service.copy_transcription_with_segments = MagicMock(return_value=uuid.uuid4())
 
         widget = TranscriptionResizerWidget(
             transcription=transcription,
@@ -155,13 +233,92 @@ class TestTranscriptionViewerWidget:
         widget.on_extend_button_clicked()
 
         # Should use default 0.2 seconds (200ms)
-        call_args = transcription_service.update_transcription_as_completed.call_args
-        new_transcript_id, segments = call_args[0]
+        call_args = transcription_service.copy_transcription_with_segments.call_args
+        original_id, segments = call_args[0]
 
         # Second segment should be extended by default 200ms
         assert segments[1].end == 529  # 329 + 200
 
         widget.close()
+
+    def test_failed_extend_leaves_no_empty_copy_behind(
+            self, qtbot, transcription, transcription_service, transcription_dao
+    ):
+        mock_signal = MagicMock()
+        widget = TranscriptionResizerWidget(
+            transcription=transcription,
+            transcription_service=transcription_service,
+            transcriptions_updated_signal=mock_signal,
+        )
+        # Block the toggled signal, it would persist the choice to the user's settings
+        with QSignalBlocker(widget.create_new_transcript_checkbox):
+            widget.create_new_transcript_checkbox.setChecked(True)
+        qtbot.add_widget(widget)
+
+        with patch.object(
+            transcription_service.transcription_segment_dao,
+            "insert",
+            side_effect=Exception("disk full"),
+        ), pytest.raises(Exception, match="disk full"):
+            widget.on_extend_button_clicked()
+
+        assert all_transcription_ids(transcription_dao) == [transcription.id]
+        mock_signal.emit.assert_not_called()
+
+        widget.close()
+
+    def test_failed_merge_marks_the_new_transcript_as_failed(
+            self, qtbot, transcription, transcription_service, transcription_dao
+    ):
+        widget = TranscriptionResizerWidget(
+            transcription=transcription,
+            transcription_service=transcription_service,
+        )
+        # Block the toggled signal, it would persist the choice to the user's settings
+        with QSignalBlocker(widget.create_new_transcript_checkbox):
+            widget.create_new_transcript_checkbox.setChecked(True)
+        qtbot.add_widget(widget)
+
+        # The merge creates the copy up front, to show progress while it runs
+        widget.new_transcript_id = transcription_service.copy_transcription(
+            transcription.id_as_uuid
+        )
+
+        with patch.object(
+            transcription_service.transcription_segment_dao,
+            "insert",
+            side_effect=Exception("disk full"),
+        ):
+            widget.on_transcription_completed([Segment(0, 100, "merged")])
+
+        copy = transcription_dao.find_by_id(str(widget.new_transcript_id))
+        assert copy.status == "failed"
+        assert copy.error_message == "disk full"
+        assert transcription_service.get_transcription_segments(widget.new_transcript_id) == []
+
+    def test_failed_in_place_merge_keeps_the_old_segments(
+            self, qtbot, transcription, transcription_service, transcription_dao
+    ):
+        widget = TranscriptionResizerWidget(
+            transcription=transcription,
+            transcription_service=transcription_service,
+        )
+        # Block the toggled signal, it would persist the choice to the user's settings
+        with QSignalBlocker(widget.create_new_transcript_checkbox):
+            widget.create_new_transcript_checkbox.setChecked(False)
+        qtbot.add_widget(widget)
+        widget.new_transcript_id = transcription.id_as_uuid
+
+        with patch.object(
+            transcription_service.transcription_segment_dao,
+            "insert",
+            side_effect=Exception("disk full"),
+        ):
+            widget.on_transcription_completed([Segment(0, 100, "merged")])
+
+        segments = transcription_service.get_transcription_segments(transcription.id_as_uuid)
+        assert [segment.text for segment in segments] == ["Bien", "venue dans"]
+        assert transcription_dao.find_by_id(transcription.id).status == "completed"
 
     def test_on_merge_button_clicked(self, qtbot: QtBot, transcription, transcription_service):
         # Prerequisite: Merge button is only enabled if word_level_timings is True
@@ -263,7 +420,7 @@ class TestTranscriptionViewerWidget:
         mock_result = MagicMock()
         mock_result.segments = [mock_result_segment]
 
-        with patch('buzz.widgets.transcription_viewer.transcription_resizer_widget.stable_whisper.transcribe_any',
+        with patch('stable_whisper.transcribe_any',
                    return_value=mock_result) as mock_transcribe_any, \
                 patch(
                     'buzz.widgets.transcription_viewer.transcription_resizer_widget.whisper_audio.load_audio') as mock_load_audio:
@@ -286,9 +443,45 @@ class TestTranscriptionViewerWidget:
             finished_spy.assert_called_once()
             emitted_segments = finished_spy.call_args[0][0]
             assert len(emitted_segments) == 1
-            assert emitted_segments[0].start == 100
-            assert emitted_segments[0].end == 200
+            assert emitted_segments[0].start == 1000
+            assert emitted_segments[0].end == 2000
             assert emitted_segments[0].text == "Hello"
+
+    def test_transcription_worker_merges_segments_closer_than_gap(
+            self, qtbot: QtBot, transcription_dao, transcription_segment_dao, transcription_service
+    ):
+        id = uuid.uuid4()
+        transcription_dao.insert(
+            Transcription(
+                id=str(id),
+                status="completed",
+                file=test_audio_path,
+                task=Task.TRANSCRIBE.value,
+                model_type=ModelType.WHISPER.value,
+                whisper_model_size=WhisperModelSize.TINY.value,
+            )
+        )
+        # 150 ms apart, below the 0.2 s merge gap
+        transcription_segment_dao.insert(TranscriptionSegment(40, 1000, "Bien.", "", str(id)))
+        transcription_segment_dao.insert(TranscriptionSegment(1150, 2000, "Venue.", "", str(id)))
+
+        mock_transcription_options = MagicMock()
+        mock_transcription_options.extract_speech = False
+        worker = TranscriptionWorker(
+            transcription=transcription_dao.find_by_id(str(id)),
+            transcription_options=mock_transcription_options,
+            transcription_service=transcription_service,
+            regroup_string="mg=0.2",
+        )
+        finished_spy = MagicMock()
+        worker.finished.connect(finished_spy)
+
+        worker.run()
+
+        emitted_segments = finished_spy.call_args[0][0]
+        assert len(emitted_segments) == 1
+        assert emitted_segments[0].start == 40
+        assert emitted_segments[0].end == 2000
 
     # TODO - Fix this test on Windows, should work.
     #  Possibly the `on_loop_toggle_changed` gets triggered on setChecked

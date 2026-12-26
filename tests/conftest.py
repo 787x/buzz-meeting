@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import contextlib
+import gc
 import glob
+import io
 import multiprocessing
 import os
 import platform
@@ -11,12 +14,15 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Callable
+import weakref
 
 # Disable the GUI startup update check during tests. The check fires an async
 # QNetworkAccessManager HTTPS request which, while in flight, interferes with
 # multiprocessing spawn on Windows and crashes child transcription processes.
 # Tests must also never depend on network availability.
 os.environ.setdefault("BUZZ_DISABLE_UPDATE_CHECK", "1")
+# pytest-qt starts the full application, which normally records a launch event.
+os.environ["BUZZ_DISABLE_TELEMETRY"] = "1"
 
 import pytest  # noqa: E402
 
@@ -114,6 +120,7 @@ def _restore_environment(name: str, original: tuple[bool, str | None]) -> None:
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:
+    _prepare_aligner()
     early_imports = sorted(
         module
         for module in _PERSISTENCE_SENSITIVE_BUZZ_MODULES
@@ -235,24 +242,8 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         QtQSettings.Scope.UserScope,
         str(paths["settings"]),
     )
-    import buzz.settings.settings as settings_module
-
-    original_qsettings = settings_module.QSettings
-
-    def sandbox_qsettings(organization: str, application: str) -> QtQSettings:
-        return QtQSettings(
-            QtQSettings.Format.IniFormat,
-            QtQSettings.Scope.UserScope,
-            organization,
-            application,
-        )
-
-    settings_module.QSettings = sandbox_qsettings
-
-    _SANDBOX_STATE.update(
-        settings_module=settings_module,
-        original_qsettings=original_qsettings,
-    )
+    _SANDBOX_STATE["settings_format"] = QtQSettings.defaultFormat()
+    QtQSettings.setDefaultFormat(QtQSettings.Format.IniFormat)
 
     from buzz.settings.settings import Settings
 
@@ -343,6 +334,10 @@ def _p0_qapp_containment_oracle(request: SubRequest):
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    # On Windows, globally deleting SIP wrappers can destroy objects owned
+    # by the application while its meeting controllers are still connected.
+    if sys.platform != "win32":
+        _cleanup_qt()
     del session, exitstatus
     if not _SANDBOX_STATE:
         return
@@ -382,8 +377,8 @@ def pytest_unconfigure(config) -> None:
         return
 
     state = _SANDBOX_STATE
-    if "settings_module" in state:
-        state["settings_module"].QSettings = state["original_qsettings"]
+    if "settings_format" in state:
+        QtQSettings.setDefaultFormat(state["settings_format"])
     for name, original in state["originals"].items():
         setattr(state["platformdirs"], name, original)
     if "db_module" in state:
@@ -468,8 +463,89 @@ def pytest_runtest_teardown(item, nextitem):
             )
 
 
+def _prepare_aligner():
+    """Apply the submodule patches and rebuild the ctc_forced_aligner extension
+    if it is out of date, like ``make test`` does. A plain ``pytest`` run would
+    otherwise test against a stale build, which segfaults when it lacks a
+    patched fix."""
+    scripts_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "scripts")
+    sys.path.insert(0, scripts_dir)
+    try:
+        import build_ctc_forced_aligner as aligner_build
+    finally:
+        sys.path.remove(scripts_dir)
+
+    # Only its "already applied" notes go to stdout, warnings go to stderr
+    with contextlib.redirect_stdout(io.StringIO()):
+        aligner_build.apply_all_patches()
+    if not aligner_build.is_up_to_date():
+        aligner_build.build()
+
+
+def _cleanup_qt():
+    """Destroy Qt objects left over by the tests while the QApplication is alive.
+
+    At interpreter exit PyQt deletes every parentless QObject still owned by
+    Python while walking sip's wrapper map. Deleting one of them can run Python
+    code that creates or frees wrappers, which changes the map mid-walk and
+    segfaults the run after all tests have passed. Deleting the leftovers here,
+    from a snapshot, leaves nothing for that exit walk to do.
+    """
+    from PyQt6 import sip
+    from PyQt6.QtCore import QCoreApplication, QEvent, QObject, QThread
+    from PyQt6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is None:
+        return
+
+    for widget in app.topLevelWidgets():
+        widget.close()
+        widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    gc.collect()
+
+    leftovers = []
+    for obj in gc.get_objects():
+        # A weak proxy passes isinstance checks for its referent, or raises
+        # ReferenceError once that is gone; the referent is checked on its own
+        if isinstance(obj, weakref.ProxyTypes):
+            continue
+        try:
+            if (
+                isinstance(obj, QObject)
+                and obj is not app
+                and not sip.isdeleted(obj)
+                and sip.ispyowned(obj)
+                and obj.parent() is None
+            ):
+                leftovers.append(obj)
+        except RuntimeError:
+            pass
+
+    # Threads must be stopped before deletion, Qt aborts on deleting a running one
+    for obj in leftovers:
+        if isinstance(obj, QThread) and not sip.isdeleted(obj):
+            obj.quit()
+            obj.wait(5_000)
+
+    main_thread = sip.unwrapinstance(QThread.currentThread())
+    for obj in leftovers:
+        if sip.isdeleted(obj):
+            continue
+        # Objects living in a still running worker thread can't be safely deleted from here
+        thread = obj.thread()
+        if thread is not None and sip.unwrapinstance(thread) != main_thread and thread.isRunning():
+            continue
+        if isinstance(obj, QThread) and obj.isRunning():
+            continue
+        sip.delete(obj)
+    leftovers.clear()
+    gc.collect()
+
+
 @pytest.fixture()
-def db() -> QSqlDatabase:
+def db(qapp) -> QSqlDatabase:
     db_module = _ensure_db_resolver_is_sandboxed()
     db = db_module.setup_test_db()
     yield db
@@ -527,9 +603,8 @@ def settings():
         random.choice(string.ascii_letters + string.digits) for _ in range(6)
     )
 
-    settings = Settings(application=application)
-    yield settings
-    settings.clear()
+    # Lives in TEST_SETTINGS_DIR, which is deleted after the run
+    return Settings(application=application)
 
 
 @pytest.fixture(scope="session")
@@ -569,3 +644,11 @@ def cleanup_testdata_exports():
         except OSError:
             pass
     _sweep_leaked_exports()
+
+
+@pytest.fixture
+def metadata_dir(tmp_path, monkeypatch):
+    """An empty transcription metadata cache for one test, see buzz.metadata_cache."""
+    path = tmp_path / "metadata"
+    monkeypatch.setenv("BUZZ_METADATA_DIR", str(path))
+    return path

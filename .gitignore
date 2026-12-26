@@ -13,6 +13,9 @@ coverage.xml
 venv/
 .claude/
 
+# Old submodule checkout left behind after switching to PyPI Demucs.
+/demucs_repo/
+
 # whisper_cpp
 whisper_cpp
 *.exe

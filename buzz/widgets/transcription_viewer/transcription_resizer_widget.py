@@ -1,11 +1,11 @@
 import re
 import os
 import logging
-import stable_whisper
 import srt
 from pathlib import Path
 from srt_equalizer import srt_equalizer
 from typing import Optional
+from uuid import UUID
 from PyQt6.QtCore import Qt, QThread, QObject, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import (
     QSpacerItem,
     QSizePolicy,
 )
-from buzz.locale import _, languages
+from buzz.locale import _
 from buzz import whisper_audio
 from buzz.db.entity.transcription import Transcription
 from buzz.db.service.transcription_service import TranscriptionService
@@ -67,8 +67,8 @@ class TranscriptionWorker(QObject):
         for buzz_segment in buzz_segments:
             words.append({
                 'word': buzz_segment.text + separator,
-                'start': buzz_segment.start_time / 100,
-                'end': buzz_segment.end_time / 100,
+                'start': buzz_segment.start_time / 1000,
+                'end': buzz_segment.end_time / 1000,
             })
             text += buzz_segment.text + separator
 
@@ -103,6 +103,8 @@ class TranscriptionWorker(QObject):
             transcription_file_exists = True
         # TODO - Fix VAD and Silence suppression that fails to work/download Vad model in compilded form on Mac and Windows
 
+        import stable_whisper  # imports torch, so keep it out of app startup
+
         try:
             result = stable_whisper.transcribe_any(
                 self.get_transcript,
@@ -123,8 +125,8 @@ class TranscriptionWorker(QObject):
         for segment in result.segments:
             segments.append(
                 Segment(
-                    start=int(segment.start * 100),
-                    end=int(segment.end * 100),
+                    start=round(segment.start * 1000),
+                    end=round(segment.end * 1000),
                     text=segment.text
                 )
             )
@@ -134,6 +136,9 @@ class TranscriptionWorker(QObject):
 
 class TranscriptionResizerWidget(QWidget):
     resize_button_clicked = pyqtSignal()
+    # Emitted along with transcriptions_updated_signal, which all open viewers
+    # share, for the viewer that opened this dialog
+    transcriptions_updated = pyqtSignal(UUID)
     transcription: Transcription
     settings = Settings()
 
@@ -336,11 +341,8 @@ class TranscriptionResizerWidget(QWidget):
 
     def save_segments(self, segments):
         if self.create_new_transcript_checkbox.isChecked():
-            transcript_id = self.transcription_service.copy_transcription(
-                self.transcription.id_as_uuid
-            )
-            self.transcription_service.update_transcription_as_completed(
-                transcript_id, segments
+            transcript_id = self.transcription_service.copy_transcription_with_segments(
+                self.transcription.id_as_uuid, segments
             )
         else:
             transcript_id = self.transcription.id_as_uuid
@@ -348,8 +350,12 @@ class TranscriptionResizerWidget(QWidget):
                 transcript_id, segments
             )
 
+        self._emit_transcriptions_updated(transcript_id)
+
+    def _emit_transcriptions_updated(self, transcript_id: UUID):
         if self.transcriptions_updated_signal:
             self.transcriptions_updated_signal.emit(transcript_id)
+        self.transcriptions_updated.emit(transcript_id)
 
     def load_preferences(self):
         self.settings.settings.beginGroup("file_transcriber")
@@ -434,8 +440,7 @@ class TranscriptionResizerWidget(QWidget):
             )
             self.transcription_service.update_transcription_progress(self.new_transcript_id, 0.0)
 
-            if self.transcriptions_updated_signal:
-                self.transcriptions_updated_signal.emit(self.new_transcript_id)
+            self._emit_transcriptions_updated(self.new_transcript_id)
         else:
             self.new_transcript_id = self.transcription.id_as_uuid
 
@@ -478,13 +483,20 @@ class TranscriptionResizerWidget(QWidget):
 
     def on_transcription_completed(self, segments):
         if self.new_transcript_id is not None:
-            if self.create_new_transcript_checkbox.isChecked():
-                self.transcription_service.update_transcription_as_completed(self.new_transcript_id, segments)
-            else:
-                self.transcription_service.replace_transcription_segments(self.new_transcript_id, segments)
+            creates_new_transcript = self.create_new_transcript_checkbox.isChecked()
+            try:
+                if creates_new_transcript:
+                    self.transcription_service.update_transcription_as_completed(self.new_transcript_id, segments)
+                else:
+                    self.transcription_service.replace_transcription_segments(self.new_transcript_id, segments)
+            except Exception as e:
+                logging.error(f"Failed to save merged segments: {e}")
+                # The copy was shown as in progress while merging; don't leave
+                # it stuck there. An in-place merge keeps the old segments.
+                if creates_new_transcript:
+                    self.transcription_service.update_transcription_as_failed(self.new_transcript_id, str(e))
 
-            if self.transcriptions_updated_signal:
-                self.transcriptions_updated_signal.emit(self.new_transcript_id)
+            self._emit_transcriptions_updated(self.new_transcript_id)
 
         self.close()
 

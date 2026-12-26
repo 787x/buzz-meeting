@@ -1,8 +1,9 @@
 import enum
 import os
 from datetime import timedelta
+from typing import List
 from unittest.mock import Mock, patch, MagicMock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from PyQt6.QtCore import Qt, QEvent
@@ -10,6 +11,7 @@ from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtSql import QSqlDatabase, QSqlQuery, QSqlRecord, QSqlTableModel
 from PyQt6.QtWidgets import QApplication, QMenu, QStyledItemDelegate
 
+from buzz import metadata_cache
 from buzz.locale import _
 from buzz.widgets.transcription_tasks_table_widget import (
     TranscriptionTasksTableWidget,
@@ -110,7 +112,11 @@ def db():
         "word_level_timings BOOLEAN DEFAULT FALSE,"  # 18
         "extract_speech BOOLEAN DEFAULT FALSE,"  # 19
         "name TEXT,"  # 20
-        "notes TEXT"  # 21
+        "notes TEXT,"  # 21
+        "metadata TEXT DEFAULT '[]',"  # 22
+        "plugin_engine_id TEXT,"  # 23
+        "plugin_model_id TEXT,"  # 24
+        "plugin_options TEXT"  # 25
         ")"
     )
     query.exec(
@@ -131,10 +137,45 @@ def mock_record(values):
 
 
 @pytest.mark.parametrize(
-    "delta, expected", [(timedelta(seconds=5), "5s"), (timedelta(seconds=65), "1m 5s")]
+    "delta, expected",
+    [
+        (timedelta(seconds=5), "5s"),
+        (timedelta(seconds=65), "1m 5s"),
+        (timedelta(hours=1, minutes=2, seconds=3), "1h 2m 3s"),
+        (timedelta(days=1, hours=2, minutes=3, seconds=4), "26h 3m 4s"),
+        (timedelta(days=2), "48h 0m 0s"),
+        (timedelta(seconds=-5), "0s"),
+        (timedelta(minutes=-30), "0s"),
+    ],
 )
 def test_format_timedelta(delta, expected):
     assert TranscriptionTasksTableWidget.format_timedelta(delta) == expected
+
+
+@pytest.mark.parametrize(
+    "time_started, progress, expected",
+    [
+        # 10s elapsed at 50% -> 10s left
+        ("2023-01-01T11:59:50", 0.5, "In Progress (50%) — ETA: 10s"),
+        # 1h 0m 20s elapsed at 25% -> 3h 1m 0s left
+        ("2023-01-01T10:59:40", 0.25, "In Progress (25%) — ETA: 3h 1m 0s"),
+    ],
+)
+def test_format_record_status_text_eta(monkeypatch, time_started, progress, expected):
+    from datetime import datetime
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2023, 1, 1, 12, 0, 0)
+
+    monkeypatch.setattr(
+        "buzz.widgets.transcription_tasks_table_widget.datetime", FixedDatetime
+    )
+    record = mock_record(
+        {"status": "IN_PROGRESS", "progress": progress, "time_started": time_started}
+    )
+    assert format_record_status_text(record) == expected
 
 
 def test_format_record_status_text_logic():
@@ -192,8 +233,13 @@ def test_column_delegates_text_getters(monkeypatch):
 
 
 @pytest.fixture
-def widget(qtbot, db):
+def widget(qtbot, db, monkeypatch):
     w = TranscriptionTasksTableWidget()
+    w.transcription_service = Mock()
+    monkeypatch.setattr(
+        "buzz.model_loader.TranscriptionModel.get_local_model_path",
+        lambda self: "/fake/model",
+    )
     qtbot.addWidget(w)
     w.model().select()
     assert w.model().rowCount() == 2
@@ -227,10 +273,76 @@ class TestTranscriptionTasksTableWidget:
             QApplication.sendEvent(widget, event)
             mock_copy.assert_called_once()
 
-    def test_delete_transcriptions(self, widget):
+    @staticmethod
+    def _insert_transcriptions(db, count: int) -> List[UUID]:
+        ids = [uuid4() for _ in range(count)]
+        query = QSqlQuery(db)
+        for i, id in enumerate(ids):
+            query.prepare(
+                "INSERT INTO transcription (id, status, time_queued) "
+                "VALUES (:id, 'completed', :time_queued)"
+            )
+            query.bindValue(":id", str(id))
+            query.bindValue(
+                ":time_queued", f"2024-01-01T{i // 3600:02d}:{i // 60 % 60:02d}:{i % 60:02d}"
+            )
+            assert query.exec()
+        return ids
+
+    @staticmethod
+    def _stored_ids(db) -> set:
+        query = QSqlQuery("SELECT id FROM transcription", db)
+        ids = set()
+        while query.next():
+            ids.add(query.value(0))
+        return ids
+
+    def test_delete_transcriptions(self, widget, db):
+        ids = self._insert_transcriptions(db, 2)
+        widget.model().select()
         initial_row_count = widget.model().rowCount()
-        widget.delete_transcriptions([widget.model().index(0, 0)])
+
+        widget.delete_transcriptions([ids[0]])
+
         assert widget.model().rowCount() == initial_row_count - 1
+        assert self._stored_ids(db) == {"1", "2", str(ids[1])}
+
+    def test_delete_transcriptions_deletes_their_metadata(self, widget, db, metadata_dir):
+        deleted_id, kept_id = self._insert_transcriptions(db, 2)
+        not_in_table_id = uuid4()
+        for id in (deleted_id, kept_id, not_in_table_id):
+            metadata_cache.save_metadata(id, "whisper_cpp", {"id": str(id)})
+        widget.model().select()
+
+        widget.delete_transcriptions([deleted_id, not_in_table_id])
+
+        assert metadata_cache.list_metadata(deleted_id) == []
+        assert metadata_cache.list_metadata(kept_id) == ["whisper_cpp"]
+        # Not deleted, as it was not in the table
+        assert metadata_cache.list_metadata(not_in_table_id) == ["whisper_cpp"]
+
+    def test_failed_delete_keeps_metadata(self, widget, db, metadata_dir):
+        transcription_id = self._insert_transcriptions(db, 1)[0]
+        metadata_cache.save_metadata(transcription_id, "whisper_cpp", {})
+        widget.model().select()
+
+        with patch.object(widget.model(), "submitAll", return_value=False):
+            widget.delete_transcriptions([transcription_id])
+
+        assert metadata_cache.list_metadata(transcription_id) == ["whisper_cpp"]
+
+    def test_delete_transcriptions_not_fetched_yet(self, widget, db):
+        ids = self._insert_transcriptions(db, 300)
+        widget.model().select()
+        # Newest first, and the model fetches only the first batch of rows
+        assert widget.model().rowCount() < 302
+        assert widget.model().canFetchMore()
+
+        widget.delete_transcriptions([ids[0]])
+
+        stored_ids = self._stored_ids(db)
+        assert str(ids[0]) not in stored_ids
+        assert len(stored_ids) == 301
 
     def test_selected_transcriptions(self, widget):
         # Due to sorting, the second row (index 1) is now the first visible row (index 0)
@@ -404,35 +516,24 @@ class TestTranscriptionTasksTableWidget:
         mock_dialog.getMultiLineText.assert_called_once()
 
     def test_context_menu_restart_action_success(self, widget, monkeypatch):
-        """Test restart action for failed/canceled transcriptions"""
-        # Mock the transcription service
-        mock_service = Mock()
-        mock_service.reset_transcription_for_restart = Mock()
-        widget.transcription_service = mock_service
-
-        # Mock QMessageBox
-        mock_messagebox = Mock()
-        monkeypatch.setattr("PyQt6.QtWidgets.QMessageBox", mock_messagebox)
-
-        # Mock the _restart_transcription_task method to avoid complex setup
-        mock_restart = Mock()
-        monkeypatch.setattr(widget, "_restart_transcription_task", mock_restart)
-
-        # Mock the transcription record to return failed status
-        mock_transcription = Mock()
-        mock_transcription.status = "failed"
-        mock_transcription.id = "12345678-1234-5678-1234-567812345678"  # Valid UUID
-        monkeypatch.setattr(widget, "transcription", Mock(return_value=mock_transcription))
-
-        # Select a row
+        transcription = self._make_transcription()
+        monkeypatch.setattr(widget, "transcription", lambda row: transcription)
         widget.selectRow(0)
 
-        # Call restart action
+        parent = Mock()
+        monkeypatch.setattr(widget, "parent", lambda: parent)
+        calls = Mock()
+        calls.attach_mock(widget.transcription_service.reset_transcription_for_restart, "reset")
+        calls.attach_mock(parent.transcriber_worker.add_task, "enqueue")
+        messagebox = Mock()
+        monkeypatch.setattr("PyQt6.QtWidgets.QMessageBox", messagebox)
+
         widget.on_restart_transcription_action()
 
-        # Verify service and restart were called
-        mock_service.reset_transcription_for_restart.assert_called_once()
-        mock_restart.assert_called_once_with(mock_transcription)
+        assert [call[0] for call in calls.mock_calls] == ["reset", "enqueue"]
+        assert calls.mock_calls[0].args[0] == UUID(transcription.id)
+        assert calls.mock_calls[1].args[0].uid == UUID(transcription.id)
+        messagebox.warning.assert_not_called()
 
     def test_context_menu_restart_action_wrong_status(self, widget, monkeypatch):
         """Test restart action shows error for non-failed/canceled transcriptions"""
@@ -464,37 +565,99 @@ class TestTranscriptionTasksTableWidget:
         mock_service.reset_transcription_for_restart.assert_not_called()
 
     def test_restart_action_canceled_status_succeeds(self, widget, monkeypatch):
-        mock_service = Mock()
-        widget.transcription_service = mock_service
-        mock_transcription = Mock()
-        mock_transcription.status = "canceled"
-        mock_transcription.id = "12345678-1234-5678-1234-567812345678"
-        monkeypatch.setattr(widget, "transcription", Mock(return_value=mock_transcription))
-        mock_restart = Mock()
-        monkeypatch.setattr(widget, "_restart_transcription_task", mock_restart)
-
+        parent = Mock()
+        monkeypatch.setattr(widget, "parent", lambda: parent)
+        transcription = self._make_transcription(status="canceled")
+        monkeypatch.setattr(widget, "transcription", lambda row: transcription)
         widget.selectRow(0)
+
         widget.on_restart_transcription_action()
 
-        mock_service.reset_transcription_for_restart.assert_called_once()
-        mock_restart.assert_called_once_with(mock_transcription)
+        parent.transcriber_worker.add_task.assert_called_once()
+        assert parent.transcriber_worker.add_task.call_args.args[0].uid == UUID(transcription.id)
 
     def test_restart_action_service_exception_shows_warning(self, widget, monkeypatch):
-        mock_service = Mock()
-        mock_service.reset_transcription_for_restart.side_effect = RuntimeError("DB error")
-        widget.transcription_service = mock_service
-        mock_transcription = Mock()
-        mock_transcription.status = "failed"
-        mock_transcription.id = "12345678-1234-5678-1234-567812345678"
-        monkeypatch.setattr(widget, "transcription", Mock(return_value=mock_transcription))
-
+        parent = Mock()
+        monkeypatch.setattr(widget, "parent", lambda: parent)
+        widget.transcription_service.reset_transcription_for_restart.side_effect = RuntimeError("DB error")
+        monkeypatch.setattr(widget, "transcription", lambda row: self._make_transcription())
         mock_messagebox = Mock()
         monkeypatch.setattr("PyQt6.QtWidgets.QMessageBox", mock_messagebox)
-
         widget.selectRow(0)
+
         widget.on_restart_transcription_action()
 
         mock_messagebox.warning.assert_called_once()
+        assert "DB error" in mock_messagebox.warning.call_args.args[2]
+        parent.transcriber_worker.add_task.assert_not_called()
+
+    # --- restarting several selected rows ---
+
+    FILE_ROW_ID = "11111111-1111-1111-1111-111111111111"
+    URL_ROW_ID = "22222222-2222-2222-2222-222222222222"
+
+    def _select_both_rows(self, widget, db, file_row_status, url_row_status):
+        """Give both rows a UUID id and a status, then select them"""
+        query = QSqlQuery(db)
+        query.exec(
+            f"UPDATE transcription SET id = '{self.FILE_ROW_ID}', status = '{file_row_status}', task = 'transcribe', model_type = 'Whisper' WHERE id = '1'"
+        )
+        query.exec(
+            f"UPDATE transcription SET id = '{self.URL_ROW_ID}', status = '{url_row_status}', task = 'transcribe', model_type = 'Whisper' WHERE id = '2'"
+        )
+        widget.refresh_all()
+        widget.selectAll()
+        assert len(widget.selectionModel().selectedRows()) == 2
+
+    def test_restart_action_restarts_every_selected_row(self, widget, db, monkeypatch):
+        parent = Mock()
+        monkeypatch.setattr(widget, "parent", lambda: parent)
+        self._select_both_rows(widget, db, "failed", "canceled")
+
+        widget.on_restart_transcription_action()
+
+        reset_calls = widget.transcription_service.reset_transcription_for_restart.call_args_list
+        expected_ids = sorted([UUID(self.FILE_ROW_ID), UUID(self.URL_ROW_ID)])
+        assert sorted(call.args[0] for call in reset_calls) == expected_ids
+        assert sorted(call.args[0].uid for call in parent.transcriber_worker.add_task.call_args_list) == expected_ids
+
+    def test_restart_action_skips_selected_rows_that_cannot_restart(self, widget, db, monkeypatch):
+        parent = Mock()
+        monkeypatch.setattr(widget, "parent", lambda: parent)
+        self._select_both_rows(widget, db, "failed", "completed")
+
+        messagebox = Mock()
+        monkeypatch.setattr("PyQt6.QtWidgets.QMessageBox", messagebox)
+        widget.on_restart_transcription_action()
+
+        widget.transcription_service.reset_transcription_for_restart.assert_called_once_with(UUID(self.FILE_ROW_ID))
+        assert [call.args[0].uid for call in parent.transcriber_worker.add_task.call_args_list] == [UUID(self.FILE_ROW_ID)]
+        messagebox.information.assert_not_called()
+
+
+    def test_restart_action_shows_message_once_if_no_selected_row_can_restart(self, widget, db, monkeypatch):
+        self._select_both_rows(widget, db, "completed", "in_progress")
+        mock_service = Mock()
+        widget.transcription_service = mock_service
+        mock_messagebox = Mock()
+        monkeypatch.setattr("PyQt6.QtWidgets.QMessageBox", mock_messagebox)
+
+        widget.on_restart_transcription_action()
+
+        mock_service.reset_transcription_for_restart.assert_not_called()
+        mock_messagebox.information.assert_called_once()
+
+    def test_context_menu_offers_restart_if_any_selected_row_can_restart(self, widget, db, monkeypatch):
+        self._select_both_rows(widget, db, "failed", "completed")
+        first_selected_row = widget.selectionModel().selectedRows()[0]
+        assert widget.transcription(first_selected_row).status == "completed"
+        mock_menu = Mock(spec=QMenu)
+        monkeypatch.setattr("buzz.widgets.transcription_tasks_table_widget.QMenu", Mock(return_value=mock_menu))
+
+        widget.contextMenuEvent(Mock())
+
+        labels = [c.args[0] for c in mock_menu.addAction.call_args_list]
+        assert "Restart Transcription" in labels
 
     # --- _restart_transcription_task ---
 
@@ -514,7 +677,7 @@ class TestTranscriptionTasksTableWidget:
             extract_speech="0",
             export_formats="txt",
             output_folder=None,
-            source="FILE_IMPORT",
+            source="file_import",
         )
         defaults.update(kwargs)
         t = Mock()
@@ -633,6 +796,7 @@ class TestTranscriptionTasksTableWidget:
         widget._restart_transcription_task(transcription)
 
         mock_messagebox.warning.assert_called_once()
+        widget.transcription_service.reset_transcription_for_restart.assert_not_called()
 
     def test_restart_task_no_worker_found_shows_warning(self, widget, monkeypatch):
         transcription = self._make_transcription()
@@ -659,6 +823,29 @@ class TestTranscriptionTasksTableWidget:
         widget._restart_transcription_task(transcription)
 
         mock_messagebox.warning.assert_called_once()
+        widget.transcription_service.reset_transcription_for_restart.assert_not_called()
+
+    def test_restart_action_unavailable_plugin_keeps_record(self, widget, monkeypatch):
+        """A restart that can't run leaves the record's status and error as they were"""
+        transcription = self._make_transcription(
+            model_type="Plugin",
+            whisper_model_size=None,
+            plugin_engine_id="missing_plugin/engine",
+            plugin_model_id="model",
+            plugin_options=None,
+        )
+        monkeypatch.setattr(widget, "transcription", lambda row: transcription)
+        parent = Mock()
+        monkeypatch.setattr(widget, "parent", lambda: parent)
+        messagebox = Mock()
+        monkeypatch.setattr("PyQt6.QtWidgets.QMessageBox", messagebox)
+        widget.selectRow(0)
+
+        widget.on_restart_transcription_action()
+
+        messagebox.warning.assert_called_once()
+        widget.transcription_service.reset_transcription_for_restart.assert_not_called()
+        parent.transcriber_worker.add_task.assert_not_called()
 
     def test_restart_task_export_formats_parsed_correctly(self, widget, monkeypatch):
         from buzz.transcriber.transcriber import OutputFormat
@@ -728,6 +915,62 @@ class TestTranscriptionTasksTableWidget:
 
         # Only the valid format should be present, invalid one skipped silently
         assert len(captured["output_formats"]) == 1
+
+    @pytest.mark.parametrize("stored, expected", [(1, True), (0, False), (None, False)])
+    def test_restart_task_keeps_word_level_timings_and_extract_speech(self, widget, monkeypatch, stored, expected):
+        # SQLite returns the BOOLEAN columns as 1 or 0
+        transcription = self._make_transcription(word_level_timings=stored, extract_speech=stored)
+
+        mock_model = Mock()
+        mock_model.get_local_model_path.return_value = "/fake/path"
+        monkeypatch.setattr("buzz.model_loader.TranscriptionModel", Mock(return_value=mock_model))
+        mock_task_cls = Mock(return_value=Mock())
+        monkeypatch.setattr("buzz.transcriber.transcriber.FileTranscriptionTask", mock_task_cls)
+        mock_main_window = Mock()
+        mock_main_window.parent.return_value = None
+        monkeypatch.setattr(widget, "parent", Mock(return_value=mock_main_window))
+
+        widget._restart_transcription_task(transcription)
+
+        options = mock_task_cls.call_args.kwargs["transcription_options"]
+        assert options.word_level_timings is expected
+        assert options.extract_speech is expected
+
+    def test_restart_keeps_word_level_timings_and_extract_speech_from_database(self, widget, db, monkeypatch):
+        from buzz.db.dao.transcription_dao import TranscriptionDAO
+        from buzz.model_loader import TranscriptionModel
+        from buzz.transcriber.transcriber import (
+            FileTranscriptionOptions,
+            FileTranscriptionTask,
+            TranscriptionOptions,
+        )
+
+        task = FileTranscriptionTask(
+            transcription_options=TranscriptionOptions(word_level_timings=True, extract_speech=True),
+            file_transcription_options=FileTranscriptionOptions(),
+            model_path="",
+            file_path="/a/b/word-level.mp3",
+        )
+        dao = TranscriptionDAO(db)
+        dao.create_transcription(task)
+        dao.update_transcription_as_failed(task.uid, "Error")
+        widget.refresh_all()
+        row = next(
+            row for row in range(widget.model().rowCount())
+            if widget.model().record(row).value("id") == str(task.uid)
+        )
+        widget.selectRow(row)
+
+        widget.transcription_service = Mock()
+        monkeypatch.setattr(TranscriptionModel, "get_local_model_path", lambda self: "/fake/model")
+        mock_worker = Mock()
+        monkeypatch.setattr(widget, "parent", Mock(return_value=Mock(transcriber_worker=mock_worker)))
+
+        widget.on_restart_transcription_action()
+
+        options = mock_worker.add_task.call_args.args[0].transcription_options
+        assert options.word_level_timings is True
+        assert options.extract_speech is True
 
     def test_column_resize_event(self, widget):
         """Test column resize event handling"""

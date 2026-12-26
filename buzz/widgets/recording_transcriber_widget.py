@@ -1,3 +1,4 @@
+import sys
 import csv
 import io
 import os
@@ -7,8 +8,7 @@ import time
 import requests
 import logging
 import datetime
-import sounddevice
-import sys
+from buzz.sounddevice_compat import sounddevice
 from enum import auto
 from typing import Optional, Tuple, Any
 
@@ -173,7 +173,15 @@ class RecordingTranscriberWidget(QWidget):
             default_value=default_model,
         )
 
-        if selected_model is None or selected_model.model_type not in model_types:
+        if selected_model is None:
+            selected_model = default_model
+        elif selected_model.model_type == ModelType.PLUGIN:
+            from buzz.plugins import engines
+
+            registered = selected_model.plugin_engine()
+            if registered is None or registered not in engines.list_engines(live=True):
+                selected_model = default_model
+        elif selected_model.model_type not in model_types:
             selected_model = default_model
 
         return selected_model
@@ -349,6 +357,7 @@ class RecordingTranscriberWidget(QWidget):
 
     def _init_export_settings(self) -> None:
         self._closing = False
+        self._close_waiting_threads = []
         self.transcript_export_file = None
         self.translation_export_file = None
         self.export_file_type = "txt"
@@ -463,27 +472,35 @@ class RecordingTranscriberWidget(QWidget):
 
         return bar
 
+    def _reset_copy_button_later(self, msec: int):
+        # A bound method rather than a lambda, so PyQt drops the timer when the
+        # window is deleted instead of calling it on a deleted button
+        QTimer.singleShot(msec, self._reset_copy_button_text)
+
+    def _reset_copy_button_text(self):
+        self.copy_transcript_button.setText(_("Copy"))
+
     def on_copy_transcript_clicked(self):
         """Handle copy transcript button click"""
         transcript_text = self.transcription_text_box.toPlainText().strip()
 
         if not transcript_text:
             self.copy_transcript_button.setText(_("Nothing to copy!"))
-            QTimer.singleShot(1500, lambda: self.copy_transcript_button.setText(_("Copy")))
+            self._reset_copy_button_later(1500)
             return
 
         app = QApplication.instance()
         if app is None:
             logging.warning("QApplication instance not available; clipboard disabled")
             self.copy_transcript_button.setText(_("Copy failed"))
-            QTimer.singleShot(1500, lambda: self.copy_transcript_button.setText(_("Copy")))
+            self._reset_copy_button_later(1500)
             return
 
         clipboard = app.clipboard()
         if clipboard is None:
             logging.warning("Clipboard not available")
             self.copy_transcript_button.setText(_("Copy failed"))
-            QTimer.singleShot(1500, lambda: self.copy_transcript_button.setText(_("Copy")))
+            self._reset_copy_button_later(1500)
             return
 
         try:
@@ -491,11 +508,11 @@ class RecordingTranscriberWidget(QWidget):
         except Exception as e:
             logging.warning("Clipboard error: %s", e)
             self.copy_transcript_button.setText(_("Copy failed"))
-            QTimer.singleShot(1500, lambda: self.copy_transcript_button.setText(_("Copy")))
+            self._reset_copy_button_later(1500)
             return
 
         self.copy_transcript_button.setText(_("Copied!"))
-        QTimer.singleShot(2000, lambda: self.copy_transcript_button.setText(_("Copy")))
+        self._reset_copy_button_later(2000)
 
     def on_show_presentation_clicked(self):
         """Handle click on 'Show in new window' button"""
@@ -675,6 +692,8 @@ class RecordingTranscriberWidget(QWidget):
             self.is_application_audio_selected()
             and self.application_audio_target_combo_box.selected_target is None
         ):
+            button_enabled = False
+        if not self.transcription_options.model.is_available():
             button_enabled = False
 
         self.record_button.setEnabled(button_enabled)
@@ -925,7 +944,10 @@ class RecordingTranscriberWidget(QWidget):
 
         self.reset_recording_controls()
 
-        if model_path == "" and self.transcription_options.model.model_type != ModelType.OPEN_AI_WHISPER_API:
+        if model_path == "" and self.transcription_options.model.model_type not in (
+            ModelType.OPEN_AI_WHISPER_API,
+            ModelType.PLUGIN,
+        ):
             self.on_transcriber_error("")
             logging.error("Model path is empty, cannot start recording.")
             return
@@ -965,7 +987,7 @@ class RecordingTranscriberWidget(QWidget):
 
         self.transcription_thread.started.connect(self.transcriber.start)
         self.transcription_thread.finished.connect(
-            self.transcription_thread.deleteLater
+            self._on_transcription_thread_finished
         )
         self.transcription_thread.finished.connect(
             lambda: setattr(self, 'transcription_thread', None)
@@ -1464,6 +1486,7 @@ class RecordingTranscriberWidget(QWidget):
         self.reset_record_button()
         self.set_recording_status_stopped()
         self.reset_recording_amplitude_listener()
+        self.transcription_stopped.emit()
         QMessageBox.critical(
             self,
             "",
@@ -1516,7 +1539,7 @@ class RecordingTranscriberWidget(QWidget):
                 thread = None
 
         if self._closing:
-            if worker_running:
+            if worker_running or self._close_waiting_threads:
                 event.ignore()
                 return
             # Deferred worker cleanup is complete — proceed normally.
@@ -1527,6 +1550,7 @@ class RecordingTranscriberWidget(QWidget):
         if (
             self.current_status == self.RecordingStatus.RECORDING
             or worker_running
+            or self.translation_thread is not None
         ):
             # Defer the close until the transcription thread finishes to avoid
             # blocking the GUI thread with a synchronous wait.
@@ -1540,22 +1564,61 @@ class RecordingTranscriberWidget(QWidget):
 
             # Connect to QThread.finished — the transcriber C++ object may already
             # be scheduled for deletion via deleteLater() by this point.
-            if thread is not None:
+            self._close_waiting_threads = []
+            for thread in (self.transcription_thread, self.translation_thread):
                 try:
-                    thread.finished.connect(self._on_close_transcriber_finished)
-                    if not thread.isRunning():
-                        self._on_close_transcriber_finished()
+                    if thread is not None and thread.isRunning():
+                        self._close_waiting_threads.append(thread)
+                        thread.finished.connect(self._on_close_thread_finished)
                 except RuntimeError:
-                    self._on_close_transcriber_finished()
-            else:
+                    pass
+
+            if not self._close_waiting_threads:
                 self._on_close_transcriber_finished()
             return
 
         self._do_close()
         super().closeEvent(event)
 
-    def _on_close_transcriber_finished(self):
+    def _cleanup_transcription_thread(self):
+        """Wait for the OS thread to exit, schedule deletion, and clear the reference.
+
+        QThread::finished is emitted before the OS thread fully exits, so we
+        must call thread.wait() before dropping the last reference or calling
+        deleteLater() — otherwise Qt destroys the C++ object while the thread
+        is still in its final cleanup steps.
+        """
+        thread = self.transcription_thread
         self.transcription_thread = None
+        if thread is not None:
+            try:
+                thread.wait()
+                thread.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _on_transcription_thread_finished(self):
+        self._cleanup_transcription_thread()
+
+    def _on_close_thread_finished(self):
+        # A bound method rather than a lambda, so the connection goes away with
+        # the window if it is deleted before the thread finishes
+        thread = self.sender()
+        # finished is emitted before the OS thread exits, see _cleanup_transcription_thread
+        try:
+            thread.wait()
+        except RuntimeError:
+            pass
+
+        if thread in self._close_waiting_threads:
+            self._close_waiting_threads.remove(thread)
+        if self._close_waiting_threads:
+            return
+
+        self._on_close_transcriber_finished()
+
+    def _on_close_transcriber_finished(self):
+        self._cleanup_transcription_thread()
         self.close()
 
     def _do_close(self):
