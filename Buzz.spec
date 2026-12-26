@@ -10,8 +10,8 @@ from PyInstaller.utils.hooks import collect_data_files, copy_metadata
 from buzz.__version__ import VERSION
 
 datas = []
-datas += collect_data_files("torch")
-datas += collect_data_files("demucs")
+# PyInstaller's torch hook collects runtime data and excludes the CPU wheel's
+# multi-gigabyte static libraries. Collecting the package again defeats that filter.
 datas += copy_metadata("tqdm")
 datas += copy_metadata("torch")
 datas += copy_metadata("regex")
@@ -173,17 +173,10 @@ a = Analysis(
     binaries=binaries,
     datas=datas,
     hiddenimports=[
-        "dora", "dora.log",
         "julius", "julius.core", "julius.resample",
-        "openunmix", "openunmix.filtering",
         "lameenc",
-        "diffq",
         "einops",
         "hydra", "hydra.core", "hydra.core.global_hydra",
-        "hydra_colorlog",
-        "museval",
-        "submitit",
-        "treetable",
         "soundfile",
         "_soundfile_data",
         "lhotse",

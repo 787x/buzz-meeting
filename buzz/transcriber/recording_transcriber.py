@@ -113,7 +113,6 @@ class RecordingTranscriber(QObject):
         self._stderr_out_of_device_memory = False
         self._stderr_lock = threading.Lock()
         self._stderr_generation = 0
-        self.process = None
         self.use_cuda = False
         self._whisper_server_port: int = 3003
 

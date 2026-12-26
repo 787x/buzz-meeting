@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 from sounddevice import PortAudioError
 
-from buzz.audio_capture.source import AudioSourceError
 from buzz.model_loader import TranscriptionModel, ModelType, WhisperModelSize
 from buzz.settings.recording_transcriber_mode import RecordingTranscriberMode
 from buzz.transcriber.recording_transcriber import (

@@ -82,6 +82,9 @@ def qapp_cls():
 
 @pytest.fixture(autouse=True)
 def disable_plugin_initialization(monkeypatch):
+    # Keep unrelated window tests independent of host GPU detection and the
+    # delayed installer dialog. The prompt tests supply their own device state.
+    monkeypatch.setattr("buzz.cuda_manager.is_nvidia_gpu_present", lambda: False)
     monkeypatch.setattr(
         "buzz.widgets.main_window.PluginManager.initialize", lambda self: None
     )
@@ -404,6 +407,19 @@ class TestMainWindow:
 
         quit_mock.assert_called_once()
         window.close()
+
+    def test_tray_quit_retries_after_meeting_cleanup(self, qtbot, transcription_service):
+        window = MainWindow(transcription_service, fake_meeting_library_service)
+        qtbot.add_widget(window)
+        window.meeting_final = Mock()
+        window.meeting_final.close.side_effect = [False, True]
+        with patch.object(window.system_tray.app, "quit") as quit_app:
+            window.system_tray.quit()
+            quit_app.assert_not_called()
+            assert not window.system_tray.closed
+            qtbot.waitUntil(lambda: window.system_tray.closed)
+            quit_app.assert_called_once()
+        assert window.meeting_final.close.call_count == 2
 
     def test_queue_busy_changes_are_serialized_on_gui_thread(
         self, qtbot, transcription_service

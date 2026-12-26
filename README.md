@@ -271,6 +271,7 @@ git submodule update --init --recursive
 
 ```bash
 uv sync --locked
+uv run --locked python scripts/build_ctc_forced_aligner.py
 ```
 
 ## 运行开发版

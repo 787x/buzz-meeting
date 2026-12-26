@@ -3,6 +3,7 @@
 import glob
 import platform
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -119,24 +120,20 @@ class CustomBuildHook(BuildHookInterface):
                 / whisper_binary_name
             )
 
-            if whisper_binary.exists():
-                print(
-                    f"Found existing whisper binary: {whisper_binary}"
-                )
-                print(
-                    "Skipping whisper.cpp build."
-                )
+            required_binaries = [whisper_binary]
+            if sys.platform == "win32":
+                required_binaries.append(whisper_binary.with_name("whisper-server.exe"))
 
-            else:
-                print(
-                    "whisper-cli not found. Building whisper.cpp..."
-                )
+            if not all(path.is_file() for path in required_binaries):
+                command = ["make", "buzz/whisper_cpp"]
+                if sys.platform == "win32":
+                    bash = shutil.which("bash")
+                    if not bash:
+                        raise RuntimeError("Building whisper.cpp requires Git Bash on PATH")
+                    command.extend(["OS=Windows_NT", f"SHELL={bash}"])
 
                 result = subprocess.run(
-                    [
-                        "make",
-                        "buzz/whisper_cpp",
-                    ],
+                    command,
                     cwd=project_root,
                     check=True,
                     capture_output=True,
@@ -157,56 +154,13 @@ class CustomBuildHook(BuildHookInterface):
 
 
             # ------------------------------------------------------------
-            # Compile translation files only if needed
-            # ------------------------------------------------------------
+            # Compile each catalog, including locales added since a previous build.
+            # polib is also used by msgfmt.py and is a build-system dependency.
+            import polib
 
             locale_dir = project_root / "buzz" / "locale"
-
-            mo_files = []
-
-            if locale_dir.exists():
-                mo_files = list(
-                    locale_dir.glob(
-                        "**/*.mo"
-                    )
-                )
-
-            if mo_files:
-                print(
-                    f"Found {len(mo_files)} translation files."
-                )
-                print(
-                    "Skipping translation build."
-                )
-
-            else:
-                print(
-                    "Translation files missing. Building..."
-                )
-
-                result = subprocess.run(
-                    [
-                        "make",
-                        "translation_mo",
-                    ],
-                    cwd=project_root,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-
-                print(result.stdout)
-
-                if result.stderr:
-                    print(
-                        result.stderr,
-                        file=sys.stderr,
-                    )
-
-                print(
-                    "Successfully compiled translation files"
-                )
-
+            for source in locale_dir.glob("*/LC_MESSAGES/buzz.po"):
+                polib.pofile(str(source)).save_as_mofile(str(source.with_suffix(".mo")))
 
             # ------------------------------------------------------------
             # Build CTC forced aligner extension
@@ -286,7 +240,6 @@ class CustomBuildHook(BuildHookInterface):
 
 
             # ------------------------------------------------------------
-            locale_dir = project_root / "buzz" / "locale"
             if locale_dir.exists():
 
                 locale_files = glob.glob(

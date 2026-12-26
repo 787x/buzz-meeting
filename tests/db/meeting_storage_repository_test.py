@@ -6,7 +6,6 @@ import uuid
 from pathlib import Path
 
 import pytest
-from PyQt6.QtCore import QCoreApplication
 from PyQt6.QtSql import QSqlDatabase, QSqlQuery
 
 from buzz.db.meeting_storage_repository import QSqlMeetingRepository
@@ -77,7 +76,7 @@ def make_bundle(
 
 
 @pytest.fixture
-def qsql_database(tmp_path: Path, qt_application):
+def qsql_database(tmp_path: Path, qapp):
     database_path = tmp_path / "meeting.sqlite"
     schema = Path("buzz/schema.sql").read_text()
     connection = sqlite3.connect(database_path)
@@ -96,17 +95,6 @@ def qsql_database(tmp_path: Path, qt_application):
     del database
     gc.collect()
     QSqlDatabase.removeDatabase(name)
-
-
-@pytest.fixture(scope="module")
-def qt_application():
-    application = QCoreApplication.instance()
-    owns_application = application is None
-    if application is None:
-        application = QCoreApplication([])
-    yield application
-    if owns_application:
-        application.quit()
 
 
 @pytest.mark.parametrize("outcome", ["COMPLETE", "PARTIAL", "FAILED"])

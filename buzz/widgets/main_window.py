@@ -134,6 +134,7 @@ class MainWindow(QMainWindow):
             meeting_notes.idle.connect(self._resume_meeting_close)
         self.meeting_capture_widget = None
         self._meeting_close_pending = False
+        self._meeting_quit_requested = False
         if meeting_controller is not None:
             meeting_controller.setParent(self)
             meeting_controller.saved.connect(self._meeting_saved)
@@ -499,7 +500,16 @@ class MainWindow(QMainWindow):
 
     def _resume_meeting_close(self):
         if self._meeting_close_pending:
-            QTimer.singleShot(0, self.close)
+            QTimer.singleShot(0, self._retry_meeting_close)
+
+    def _retry_meeting_close(self):
+        if self._quitting or not self._meeting_close_pending:
+            return
+        # A deferred Quit must bypass close-to-tray, even for a hidden window.
+        if self._meeting_quit_requested:
+            self.system_tray.quit()
+        else:
+            self.close()
 
     def on_meetings_action_triggered(self):
         if self.meetings_library_widget is None:
@@ -820,6 +830,8 @@ class MainWindow(QMainWindow):
         self.save_geometry()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if self.system_tray.quitting:
+            self._meeting_quit_requested = True
         if self.meeting_controller is not None and self.meeting_controller.active:
             event.ignore()
             if self._meeting_close_pending:
@@ -836,6 +848,7 @@ class MainWindow(QMainWindow):
                 self.meeting_controller.end()
             else:
                 self._meeting_close_pending = False
+                self._meeting_quit_requested = False
             return
         if self.meeting_speakers is not None and not self.meeting_speakers.close():
             event.ignore()
@@ -858,7 +871,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 "Finishing final transcription before closing…"
             )
-            QTimer.singleShot(50, self.close)
+            QTimer.singleShot(50, self._retry_meeting_close)
             return
         self._quitting = True
         self.system_tray.shutdown()

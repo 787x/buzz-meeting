@@ -25,17 +25,6 @@ from buzz.transcriber.transcriber import (
 from buzz.transcriber.whisper_file_transcriber import DetailedTranscriptionWord
 
 
-@pytest.fixture(scope="module")
-def qt_application():
-    application = QCoreApplication.instance()
-    owns_application = application is None
-    if application is None:
-        application = QCoreApplication([])
-    yield application
-    if owns_application:
-        application.quit()
-
-
 class TestModelResolution:
     def test_resolve_whisper_model_type(self) -> None:
         from buzz.model_loader import ModelType
@@ -77,7 +66,7 @@ class TestModelResolution:
 class TestAdapterSignals:
     """Test adapter signal behavior without real ASR."""
 
-    def test_error_on_missing_model(self, qt_application, tmp_path: Path) -> None:
+    def test_error_on_missing_model(self, qapp, tmp_path: Path) -> None:
         """If model not available locally, adapter emits error signal."""
         adapter = MeetingTrackTranscriber()
         errors: list[str] = []
@@ -102,7 +91,7 @@ class TestAdapterSignals:
 
         adapter.shutdown()
 
-    def test_error_when_already_active(self, qt_application, tmp_path: Path) -> None:
+    def test_error_when_already_active(self, qapp, tmp_path: Path) -> None:
         """Cannot start a second transcription while one is active."""
         adapter = MeetingTrackTranscriber()
         errors: list[str] = []
@@ -135,14 +124,14 @@ class TestAdapterSignals:
         # Both should fail with model-not-available, not "already active"
         assert all("not available" in e for e in errors)
 
-    def test_shutdown_stops_transcriber(self, qt_application) -> None:
+    def test_shutdown_stops_transcriber(self, qapp) -> None:
         """Shutdown completes without error when nothing is active."""
         adapter = MeetingTrackTranscriber()
         assert adapter.shutdown()
         assert adapter.shutdown(0)
 
     def test_shutdown_requires_observed_worker_destruction(
-        self, qt_application, monkeypatch
+        self, qapp, monkeypatch
     ) -> None:
         from unittest.mock import Mock
         from buzz.meeting import meeting_transcriber_adapter as module
@@ -204,7 +193,7 @@ class TestAdapterSignals:
             module._owned_worker_controllers.pop(worker_key, None)
 
     def test_shutdown_requires_observed_thread_exit(
-        self, qt_application, monkeypatch
+        self, qapp, monkeypatch
     ) -> None:
         from unittest.mock import Mock
         from buzz.meeting import meeting_transcriber_adapter as module
@@ -236,7 +225,7 @@ class TestAdapterSignals:
         assert ".terminate(" not in source
 
     def test_cleanup_helper_launch_failure_retains_ownership(
-        self, qt_application, monkeypatch
+        self, qapp, monkeypatch
     ) -> None:
         from unittest.mock import Mock
         from buzz.meeting import meeting_transcriber_adapter as module
@@ -291,7 +280,7 @@ class TestAdapterSignals:
             module._owned_workers.discard(worker_key)
             module._owned_worker_controllers.pop(worker_key, None)
 
-    def test_waits_share_one_deadline(self, qt_application, monkeypatch):
+    def test_waits_share_one_deadline(self, qapp, monkeypatch):
         from unittest.mock import Mock
         from buzz.meeting import meeting_transcriber_adapter as module
 
@@ -368,7 +357,7 @@ class TestTaskConstruction:
 
 
 class TestRichResultConversion:
-    def test_v1_emits_list_to_track_completed(self, qt_application) -> None:
+    def test_v1_emits_list_to_track_completed(self, qapp) -> None:
         adapter = MeetingTrackTranscriber()
         emitted: list = []
         adapter.track_completed.connect(emitted.append)
@@ -380,7 +369,7 @@ class TestRichResultConversion:
         assert isinstance(emitted[0], list)
         assert emitted[0][0].text == "phrase"
 
-    def test_v2_emits_result_to_track_rich_completed(self, qt_application) -> None:
+    def test_v2_emits_result_to_track_rich_completed(self, qapp) -> None:
         adapter = MeetingTrackTranscriber()
         emitted: list[TrackTranscriptionResult] = []
         adapter.track_rich_completed.connect(emitted.append)

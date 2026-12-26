@@ -10,7 +10,6 @@ import uuid
 from pathlib import Path
 
 import pytest
-from PyQt6.QtCore import QCoreApplication
 from PyQt6.QtSql import QSqlDatabase, QSqlQuery
 
 from buzz.db.meeting_storage_repository import QSqlMeetingRepository
@@ -75,19 +74,8 @@ def _make_meeting_bundle(meeting_id: str | None = None) -> MeetingPersistenceBun
     )
 
 
-@pytest.fixture(scope="module")
-def qt_application():
-    application = QCoreApplication.instance()
-    owns_application = application is None
-    if application is None:
-        application = QCoreApplication([])
-    yield application
-    if owns_application:
-        application.quit()
-
-
 @pytest.fixture
-def qsql_database(tmp_path, qt_application):
+def qsql_database(tmp_path, qapp):
     database_path = tmp_path / "meeting_summary.sqlite"
     schema = Path("buzz/schema.sql").read_text()
     connection = sqlite3.connect(database_path)

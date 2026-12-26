@@ -116,6 +116,13 @@ class MeetingCaptureWidget(QWidget):
         recording_layout.addWidget(self.open_button)
         layout.addWidget(self.recording_group)
         self.setMinimumWidth(560)
+        # Nested form layouts can underestimate the height of a wrapping label
+        # when the application audio controls appear under the Windows style.
+        help_width = self.minimumWidth()
+        for container in (layout, setup_layout, final_layout, self.setup_group, final_group):
+            margins = container.contentsMargins()
+            help_width -= margins.left() + margins.right()
+        self.model_help.setMinimumHeight(self.model_help.heightForWidth(help_width))
         self.start_button.clicked.connect(self._start)
         self.stop_button.clicked.connect(controller.end)
         self.open_button.clicked.connect(

@@ -9,7 +9,7 @@ mac_dmg_path := ./dist/Buzz-${version}-mac.dmg
 CTC_WINDOWS_PACKAGE_WORKER ?= _bundle_windows_transaction
 bundle_windows:
 	@echo Windows packaging requires Git Bash or a compatible Bash on PATH.
-	@bash -c 'bash_path="$$(command -v bash)" || exit 127; win_shell="$$(cygpath -w "$$bash_path" 2>/dev/null)" || exit 127; test -n "$$win_shell" || exit 127; exec "$(MAKE)" --no-print-directory SHELL="$$win_shell" _bundle_windows_prepare'
+	@bash -c 'bash_path="$$(command -v bash)" || exit 127; win_shell="$$(cygpath -w "$$bash_path" 2>/dev/null)" || exit 127; test -n "$$win_shell" || exit 127; exec "$(MAKE)" --no-print-directory SHELL="$$win_shell" OS=Windows_NT _bundle_windows_prepare'
 
 _bundle_windows_prepare:
 	@set -e; \
@@ -398,16 +398,13 @@ translation_po:
 	rm ${TMP_POT_FILE_PATH}.bak
 	msgmerge -U ${PO_FILE_PATH} ${TMP_POT_FILE_PATH}
 
-# On windows we can have two ways to compile locales, one for CI the other for local builds
-# Will try both and ignore errors if they fail
 translation_mo:
 ifeq ($(OS), Windows_NT)
-	-forfiles /p buzz\locale /c "cmd /c python ..\..\msgfmt.py -o @path\LC_MESSAGES\buzz.mo @path\LC_MESSAGES\buzz.po"
-	-for dir in buzz/locale/*/ ; do \
+	set -e; for dir in buzz/locale/*/ ; do \
 		python msgfmt.py -o $$dir/LC_MESSAGES/buzz.mo $$dir/LC_MESSAGES/buzz.po; \
 	done
 else
-	for dir in buzz/locale/*/ ; do \
+	set -e; for dir in buzz/locale/*/ ; do \
 		python3 msgfmt.py -o $$dir/LC_MESSAGES/buzz.mo $$dir/LC_MESSAGES/buzz.po; \
 	done
 endif
