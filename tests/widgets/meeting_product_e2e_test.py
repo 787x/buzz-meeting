@@ -288,9 +288,15 @@ def test_product_workspace_transcript_speakers_manual_notes_and_minutes(
     widget.name_edit.setText("Meeting participant")
     widget.save_name_button.click()
     widget.tabs.setCurrentIndex(0)
+    widget.transcript_edit.selectAll()
     widget.line_speaker.setCurrentIndex(1)
     widget.assign_lines.click()
-    assert "Meeting participant" in widget.transcript_edit.toPlainText()
+    assert widget.transcript_edit.toPlainText().count("Meeting participant") == 2
+    assert all(item.overridden for item in p.detail.load(identity).speaker_review.words)
+    assert all(
+        entry.speaker_name == "Meeting participant"
+        for entry in p.notes.prepare(identity).request.transcript
+    )
     widget.tabs.setCurrentIndex(1)
     widget.complete_button.click()
     persisted_review = p.detail.load(identity).speaker_review

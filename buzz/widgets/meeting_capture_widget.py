@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from threading import Thread
 from datetime import datetime
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
@@ -30,7 +31,7 @@ from buzz.audio_capture.windows_process_source import WindowsProcessAudioSource
 from buzz.audio_capture.windows_system_source import WindowsSystemAudioSource
 from buzz.meeting.final_transcription import FinalTranscriptionConfig
 from buzz.settings.settings import Settings
-from buzz.meeting.live_preview import LivePreview, UnusedRemote
+from buzz.meeting.live_preview import LivePreview, UnusedRemote, recommend_local_model
 from buzz.meeting.meeting_session import MeetingRemoteSourceKind
 from buzz.meeting.meeting_workflow import MeetingWorkflowState
 from buzz.widgets.application_audio_target_combo_box import (
@@ -64,14 +65,14 @@ class MeetingCaptureWidget(QWidget):
         self.model_size = QComboBox(self)
         self.model_size.addItems(["TINY", "BASE", "SMALL", "MEDIUM", "LARGEV3"])
         self.settings = Settings()
-        self.model_size.setCurrentText(
-            self.settings.value(Settings.Key.MEETING_MODEL_SIZE, "SMALL")
-        )
-        self.model_size.activated.connect(
-            lambda: self.settings.set_value(
-                Settings.Key.MEETING_MODEL_SIZE, self.model_size.currentText()
-            )
-        )
+        preferred = self.settings.value(Settings.Key.MEETING_MODEL_SIZE, "")
+        self.model_size.setCurrentText(preferred or "SMALL")
+        self.recommendations = []
+        if not preferred:
+            Thread(
+                target=recommend_local_model, args=(self.recommendations,), daemon=True
+            ).start()
+        self.model_size.activated.connect(self._remember_model)
         self.model_help = QLabel(
             "Final transcription runs after the recording is saved. "
             "If the model is unavailable, the recording remains saved "
@@ -171,6 +172,12 @@ class MeetingCaptureWidget(QWidget):
         self._timer.start()
         self._render()
 
+    def _remember_model(self):
+        self.recommendations = []
+        self.settings.set_value(
+            Settings.Key.MEETING_MODEL_SIZE, self.model_size.currentText()
+        )
+
     def _source_changed(self):
         if self.remote.currentData() is MeetingRemoteSourceKind.APPLICATION:
             self._refresh_targets()
@@ -219,6 +226,10 @@ class MeetingCaptureWidget(QWidget):
 
     def _render(self):
         active = self.controller.active
+        if not active and self.recommendations:
+            candidate = self.recommendations.pop()
+            if self.model_size.currentText() == "SMALL":
+                self.model_size.setCurrentText(candidate)
         self.title.setEnabled(not active)
         recording = self.controller.status.startswith("Recording")
         if not recording and self.preview:

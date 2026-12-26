@@ -51,6 +51,7 @@ from buzz.meeting.meeting_detail import (
     MeetingDetailSpeakerReviewState,
     MeetingDetailTranscriptState,
 )
+from buzz.meeting.meeting_session import MeetingRemoteSourceKind
 from buzz.meeting.meeting_storage import StoredMeetingAudioTrack
 from buzz.widgets.meeting_speaker_generation import can_generate_review
 from buzz.meeting.speaker_review import (
@@ -294,7 +295,7 @@ class MeetingDetailWidget(QWidget):
         self.generation_status_label = QLabel(review_group)
         self.generation_status_label.setWordWrap(True)
         self.count = QSpinBox()
-        self.count.setRange(0, 20)
+        self.count.setRange(0, 8)
         self.count.setSpecialValueText(_("Auto"))
         self.count.setPrefix(_("Speakers per track: "))
         self.count.setVisible(self._speaker_generation is not None)
@@ -384,6 +385,12 @@ class MeetingDetailWidget(QWidget):
         info_layout = QVBoxLayout(info)
         info_layout.addWidget(metadata_group)
         info_layout.addWidget(audio_group, 1)
+        self.caption_group = QGroupBox(_("Live captions (preliminary)"))
+        caption_layout = QVBoxLayout(self.caption_group)
+        self.saved_captions = QPlainTextEdit()
+        self.saved_captions.setReadOnly(True)
+        caption_layout.addWidget(self.saved_captions)
+        info_layout.addWidget(self.caption_group, 1)
         self.tabs.addTab(info, _("Info"))
 
     def open_meeting(self, meeting_id: uuid.UUID) -> None:
@@ -429,13 +436,15 @@ class MeetingDetailWidget(QWidget):
                 self.setWindowTitle((folder / "title.txt").read_text(encoding="utf8"))
             except (OSError, ValueError):
                 pass
-            if not snapshot.transcript or not snapshot.transcript.segments:
-                try:
-                    self.transcript_edit.setPlainText(
-                        (folder / "captions.txt").read_text(encoding="utf8")
-                    )
-                except (OSError, ValueError):
-                    pass
+            try:
+                captions = (folder / "captions.txt").read_text(encoding="utf8")
+            except (OSError, ValueError):
+                captions = ""
+            if captions:
+                self.saved_captions.setPlainText(captions)
+                self.caption_group.show()
+                if not snapshot.transcript or not snapshot.transcript.segments:
+                    self.transcript_edit.setPlainText(captions)
         self._snapshot = snapshot
         self.state_label.clear()
         self._render(snapshot)
@@ -446,6 +455,8 @@ class MeetingDetailWidget(QWidget):
         self.retry_transcription_button.setEnabled(False)
         self.cancel_button.hide()
         self.reprocess_button.setVisible(False)
+        self.caption_group.hide()
+        self.saved_captions.clear()
         self.progress_label.clear()
         self.versions.clear()
         self.versions.hide()
@@ -494,6 +505,11 @@ class MeetingDetailWidget(QWidget):
                 track
                 for track in (meeting.microphone, meeting.remote)
                 if track is not None
+                and not (
+                    track.role is MeetingTrackRole.REMOTE
+                    and meeting.remote_source_kind
+                    is MeetingRemoteSourceKind.MICROPHONE_ONLY
+                )
             )
         )
         self._render_transcript(snapshot)
@@ -651,26 +667,32 @@ class MeetingDetailWidget(QWidget):
             )
             self.transcript_edit.find(self.search.text())
 
-    def _save_lines(self, rows, field, value):
+    def _save_line(self, row, value):
         try:
-            save_edits(self._snapshot, self._edits, rows, field, value)
+            save_edits(self._snapshot, self._edits, row, value)
         except (ValueError, OSError) as exc:
             self.state_label.setText(str(exc))
             return
         self.refresh()
         cursor = self.transcript_edit.textCursor()
         cursor.setPosition(
-            self.transcript_edit.document().findBlockByNumber(rows[0]).position()
+            self.transcript_edit.document().findBlockByNumber(row).position()
         )
         self.transcript_edit.setTextCursor(cursor)
 
     def _correct_line(self):
         row = self.transcript_edit.textCursor().blockNumber()
+        original = self._snapshot
         value, ok = QInputDialog.getMultiLineText(
             self, _("Correct transcript"), _("Text (saved on OK)"), self._lines[row][0]
         )
         if ok and value.strip():
-            self._save_lines([row], "text", value.strip())
+            if self._snapshot is not original:
+                self.state_label.setText(
+                    _("Transcript refreshed. Select the line again.")
+                )
+                return
+            self._save_line(row, value.strip())
 
     def _assign_lines(self):
         cursor = self.transcript_edit.textCursor()

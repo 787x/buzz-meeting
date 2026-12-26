@@ -25,14 +25,18 @@ def read_edits(snapshot):
     return data
 
 
-def save_edits(snapshot, edits, rows, field, value):
+def segment_key(segment):
+    # Retrying a failed track can insert earlier segments in the merged order.
+    return f"{segment.source_role.name}:{segment.source_track_ordinal}"
+
+
+def save_edits(snapshot, edits, row, value):
     path = edits_path(snapshot)
     if path is None or read_edits(snapshot) != edits:
         raise ValueError("Meeting changed. Reopen it before editing.")
     segments = dict(edits.get("segments", {}))
-    for row in rows:
-        key = str(row)
-        segments[key] = {**segments.get(key, {}), field: value}
+    key = segment_key(snapshot.transcript.segments[row])
+    segments[key] = {"text": value}
     data = dict(segments=segments, updated=datetime.now(timezone.utc).isoformat())
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         tmp.write(json.dumps(data, ensure_ascii=False).encode("utf8"))
@@ -53,8 +57,8 @@ def current_lines(snapshot, edits):
             groups.setdefault(key, set()).add(
                 (str(item.effective_speaker_id), item.overridden)
             )
-    for row, segment in enumerate(snapshot.transcript.segments):
-        entry = edits.get("segments", {}).get(str(row), {})
+    for segment in snapshot.transcript.segments:
+        entry = edits.get("segments", {}).get(segment_key(segment), {})
         key = (segment.source_role, segment.source_track_ordinal)
         group = groups.get(key, set())
         ids = {pair[0] for pair in group}

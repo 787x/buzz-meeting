@@ -20,6 +20,20 @@ class UnusedRemote:
         pass
 
 
+def recommend_local_model(results):
+    """Probe local files only. The widget polls without waiting for I/O."""
+    from buzz.model_loader import ModelType, TranscriptionModel, WhisperModelSize
+
+    for name in ("SMALL", "MEDIUM", "LARGEV3", "BASE", "TINY"):
+        try:
+            model = TranscriptionModel(ModelType.FASTER_WHISPER, WhisperModelSize[name])
+            if model.get_local_model_path():
+                results.append(name)
+                return
+        except Exception:
+            continue
+
+
 def local_model(size):
     from buzz.model_loader import ModelType, TranscriptionModel, WhisperModelSize
 
