@@ -16,21 +16,28 @@ _bundle_windows_prepare:
 	expected_ctc_commit=11855d1de76af2b490dd2e8e2db2661805ae90a0; \
 	expected_setup_head=5f473ca98ef3b6ef225bfcb20fc4ff02105c4872; \
 	expected_setup_generated=7b169591d41ec8db934d102962199f4c9c7dcafd; \
+	expected_impl_head=523aaba0cb6bd69472c1fe7eb78348f700f0a75e; \
+	expected_impl_generated=416a5291873016c8f4391190c155811321d343a6; \
 	gitlink="$$(git ls-tree HEAD -- ctc_forced_aligner | awk '{print $$3}')"; \
 	ctc_head="$$(git -C ctc_forced_aligner rev-parse HEAD)"; \
 	setup_head="$$(git -C ctc_forced_aligner rev-parse HEAD:setup.py)"; \
+	impl_head="$$(git -C ctc_forced_aligner rev-parse HEAD:ctc_forced_aligner/forced_align_impl.cpp)"; \
 	setup_worktree="$$(git -C ctc_forced_aligner hash-object --path=setup.py setup.py)"; \
-	if [ "$$gitlink" != "$$expected_ctc_commit" ] || [ "$$ctc_head" != "$$expected_ctc_commit" ] || [ "$$setup_head" != "$$expected_setup_head" ]; then \
+	impl_worktree="$$(git -C ctc_forced_aligner hash-object --path=ctc_forced_aligner/forced_align_impl.cpp ctc_forced_aligner/forced_align_impl.cpp)"; \
+	if [ "$$gitlink" != "$$expected_ctc_commit" ] || [ "$$ctc_head" != "$$expected_ctc_commit" ] || [ "$$setup_head" != "$$expected_setup_head" ] || [ "$$impl_head" != "$$expected_impl_head" ]; then \
 		echo "Unexpected CTC source identity; refusing Windows packaging" >&2; exit 1; \
 	fi; \
 	if ! git diff --cached --quiet -- ctc_forced_aligner || ! git -C ctc_forced_aligner diff --cached --quiet; then \
 		echo "Staged CTC changes are not allowed during Windows packaging" >&2; exit 1; \
 	fi; \
-	tracked="$$(git -C ctc_forced_aligner diff --name-only)"; \
-	case "$$setup_worktree:$$tracked" in \
-		"$$expected_setup_head:") normalize_setup=0 ;; \
-		"$$expected_setup_generated:setup.py") normalize_setup=1 ;; \
-		*) echo "CTC tracked state is neither clean nor the exact known uv-generated setup.py state" >&2; git -C ctc_forced_aligner status --short >&2; exit 1 ;; \
+	tracked="$$(git -C ctc_forced_aligner diff --name-only | tr '\n' ',' | sed 's/,$$//')"; \
+	normalize_setup=0; normalize_impl=0; \
+	case "$$setup_worktree:$$impl_worktree:$$tracked" in \
+		"$$expected_setup_head:$$expected_impl_head:") ;; \
+		"$$expected_setup_generated:$$expected_impl_head:setup.py") normalize_setup=1 ;; \
+		"$$expected_setup_head:$$expected_impl_generated:ctc_forced_aligner/forced_align_impl.cpp") normalize_impl=1 ;; \
+		"$$expected_setup_generated:$$expected_impl_generated:ctc_forced_aligner/forced_align_impl.cpp,setup.py") normalize_setup=1; normalize_impl=1 ;; \
+		*) echo "CTC tracked state is neither clean nor a known patched state" >&2; git -C ctc_forced_aligner status --short >&2; exit 1 ;; \
 	esac; \
 	ext_suffix="$$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX") or "")')"; \
 	platform_tag="$$(python -c 'import sysconfig; print(sysconfig.get_platform())')"; \
@@ -87,7 +94,9 @@ _bundle_windows_prepare:
 	if [ -f "ctc_forced_aligner/$$package_pyd" ]; then mv "ctc_forced_aligner/$$package_pyd" "$$stash/package.pyd"; saved_pyd=1; fi; \
 	if [ -d "ctc_forced_aligner/$$package_cache" ]; then mv "ctc_forced_aligner/$$package_cache" "$$stash/package-cache"; saved_cache=1; fi; \
 	if [ $$normalize_setup -eq 1 ]; then git -C ctc_forced_aligner restore --worktree --source=HEAD -- setup.py; fi; \
+	if [ $$normalize_impl -eq 1 ]; then git -C ctc_forced_aligner restore --worktree --source=HEAD -- ctc_forced_aligner/forced_align_impl.cpp; fi; \
 	if [ "$$(git -C ctc_forced_aligner hash-object --path=setup.py setup.py)" != "$$expected_setup_head" ] || \
+		[ "$$(git -C ctc_forced_aligner hash-object --path=ctc_forced_aligner/forced_align_impl.cpp ctc_forced_aligner/forced_align_impl.cpp)" != "$$expected_impl_head" ] || \
 		! git -C ctc_forced_aligner diff --quiet || ! git -C ctc_forced_aligner diff --cached --quiet || \
 		[ -n "$$(git -C ctc_forced_aligner ls-files --others)" ]; then \
 		echo "CTC is not clean after generated-state normalization" >&2; git -C ctc_forced_aligner status --short >&2; exit 1; \
@@ -102,7 +111,7 @@ _bundle_windows_transaction:
 		echo "$$ctc_status" >&2; \
 		exit 1; \
 	fi; \
-	trap 'status=$$?; trap - EXIT; set +e; cleanup_status=0; git -C ctc_forced_aligner restore --worktree -- setup.py || cleanup_status=1; rm -rf ctc_forced_aligner/build || cleanup_status=1; rm -f ctc_forced_aligner/ctc_forced_aligner/ctc_forced_aligner*.pyd || cleanup_status=1; remaining=$$(git -C ctc_forced_aligner status --porcelain --untracked-files=all); if [ -n "$$remaining" ]; then echo "ctc_forced_aligner is not clean after Windows packaging cleanup" >&2; echo "$$remaining" >&2; cleanup_status=1; fi; if [ $$status -ne 0 ]; then exit $$status; fi; if [ $$cleanup_status -ne 0 ]; then exit $$cleanup_status; fi; exit 0' EXIT; \
+	trap 'status=$$?; trap - EXIT; set +e; cleanup_status=0; git -C ctc_forced_aligner restore --worktree -- setup.py ctc_forced_aligner/forced_align_impl.cpp || cleanup_status=1; rm -rf ctc_forced_aligner/build || cleanup_status=1; rm -f ctc_forced_aligner/ctc_forced_aligner/ctc_forced_aligner*.pyd || cleanup_status=1; remaining=$$(git -C ctc_forced_aligner status --porcelain --untracked-files=all); if [ -n "$$remaining" ]; then echo "ctc_forced_aligner is not clean after Windows packaging cleanup" >&2; echo "$$remaining" >&2; cleanup_status=1; fi; if [ $$status -ne 0 ]; then exit $$status; fi; if [ $$cleanup_status -ne 0 ]; then exit $$cleanup_status; fi; exit 0' EXIT; \
 	$(MAKE) --no-print-directory _bundle_windows_impl
 
 _bundle_windows_impl: dist/Buzz

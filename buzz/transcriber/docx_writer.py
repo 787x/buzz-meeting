@@ -10,6 +10,7 @@ __all__ = [
     "DocxRun",
     "DocxWriter",
     "write_plain_docx",
+    "write_speaker_docx",
 ]
 
 # Same default gap (ms) used by the TXT exporter to split paragraphs.
@@ -48,6 +49,8 @@ _DOCUMENT_TEMPLATE = (
 class DocxRun:
     text: str
     bold: bool = False
+    color: str | None = None
+    break_newlines: bool = False
 
 
 class DocxWriter:
@@ -62,8 +65,14 @@ class DocxWriter:
     def add_heading(self, text: str) -> None:
         self._paragraphs.append(_heading_xml(text))
 
-    def add_paragraph(self, content: str | Sequence[DocxRun]) -> None:
-        self._paragraphs.append(_paragraph_xml(_content_runs(content)))
+    def add_paragraph(
+        self,
+        content: str | Sequence[DocxRun],
+        spacing_after: int | None = None,
+    ) -> None:
+        self._paragraphs.append(
+            _paragraph_xml(_content_runs(content), spacing_after=spacing_after)
+        )
 
     def add_bullet(self, content: str | Sequence[DocxRun]) -> None:
         runs = [DocxRun("• "), *_content_runs(content)]
@@ -120,6 +129,61 @@ def write_plain_docx(
     writer.write(out_path)
 
 
+def write_speaker_docx(
+    out_path: str,
+    title: str,
+    segments,
+    include_timestamps: bool,
+    unassigned_label: str = "Unassigned",
+) -> None:
+    """Write speaker-grouped transcript segments to a DOCX file."""
+    from buzz.speaker_transcript import SPEAKER_COLORS, group_speaker_segments
+
+    writer = DocxWriter()
+    writer.add_title(title)
+    groups, speaker_order = group_speaker_segments(
+        segments,
+        paragraph_split_time=PARAGRAPH_SPLIT_TIME,
+    )
+    colors = {
+        speaker: SPEAKER_COLORS[index % len(SPEAKER_COLORS)].lstrip("#")
+        for index, speaker in enumerate(speaker_order)
+    }
+
+    for group in groups:
+        if not group.text:
+            continue
+        speaker_label = group.speaker or unassigned_label
+        label_runs = [
+            DocxRun(
+                f"● {speaker_label}",
+                bold=True,
+                color=colors.get(group.speaker, "757575"),
+            )
+        ]
+        if include_timestamps:
+            label_runs.append(
+                DocxRun(
+                    "  " + _timestamp_text(group.start_time, group.end_time),
+                    bold=False,
+                    color="666666",
+                )
+            )
+        writer.add_paragraph(label_runs, spacing_after=40)
+        writer.add_paragraph(
+            [DocxRun(group.text, bold=False, color="000000", break_newlines=True)],
+            spacing_after=220,
+        )
+
+    writer.write(out_path)
+
+
+def _timestamp_text(start_time: int, end_time: int) -> str:
+    from buzz.transcriber.file_transcriber import to_timestamp
+
+    return f"[{to_timestamp(start_time)} – {to_timestamp(end_time)}]"
+
+
 def _content_runs(content: str | Sequence[DocxRun]) -> list[DocxRun]:
     if isinstance(content, str):
         return [DocxRun(content)]
@@ -127,12 +191,37 @@ def _content_runs(content: str | Sequence[DocxRun]) -> list[DocxRun]:
 
 
 def _run_xml(run: DocxRun) -> str:
-    props = "<w:rPr><w:b/></w:rPr>" if run.bold else ""
-    return f'<w:r>{props}<w:t xml:space="preserve">' f"{escape(run.text)}</w:t></w:r>"
+    properties = []
+    if run.bold:
+        properties.append("<w:b/>")
+    if run.color:
+        properties.append(f'<w:color w:val="{run.color.lstrip("#")}"/>')
+    run_properties = "<w:rPr>" + "".join(properties) + "</w:rPr>" if properties else ""
+    if run.break_newlines:
+        text_parts = run.text.split("\n")
+        content = "<w:br/>".join(
+            f'<w:t xml:space="preserve">{escape(part)}</w:t>' for part in text_parts
+        )
+    else:
+        content = f'<w:t xml:space="preserve">{escape(run.text)}</w:t>'
+    return f"<w:r>{run_properties}{content}</w:r>"
 
 
-def _paragraph_xml(runs: Sequence[DocxRun]) -> str:
-    return "<w:p>" + "".join(_run_xml(run) for run in runs) + "</w:p>"
+def _paragraph_xml(
+    runs: Sequence[DocxRun],
+    spacing_after: int | None = None,
+) -> str:
+    paragraph_properties = (
+        f'<w:pPr><w:spacing w:after="{spacing_after}"/></w:pPr>'
+        if spacing_after is not None
+        else ""
+    )
+    return (
+        "<w:p>"
+        + paragraph_properties
+        + "".join(_run_xml(run) for run in runs)
+        + "</w:p>"
+    )
 
 
 def _title_xml(text: str) -> str:

@@ -83,9 +83,13 @@ def test_pre_pr10_migration_preserves_rows_adds_tables_and_is_repeatable(
     database.commit()
 
     schema = Path("buzz/schema.sql").read_text()
+    expected_migrated_segment = (*segment, "")
     assert dumb_migrate_db(database, schema)
     assert database.execute("SELECT * FROM transcription").fetchone() == transcription
-    assert database.execute("SELECT * FROM transcription_segment").fetchone() == segment
+    assert (
+        database.execute("SELECT * FROM transcription_segment").fetchone()
+        == expected_migrated_segment
+    )
     tables = {
         row[0]
         for row in database.execute(
@@ -102,5 +106,8 @@ def test_pre_pr10_migration_preserves_rows_adds_tables_and_is_repeatable(
 
     assert not dumb_migrate_db(database, schema)
     assert database.execute("SELECT * FROM transcription").fetchone() == transcription
-    assert database.execute("SELECT * FROM transcription_segment").fetchone() == segment
+    assert (
+        database.execute("SELECT * FROM transcription_segment").fetchone()
+        == expected_migrated_segment
+    )
     database.close()

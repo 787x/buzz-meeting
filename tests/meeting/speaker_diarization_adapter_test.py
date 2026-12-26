@@ -494,5 +494,65 @@ def test_cpu_cuda_restores_on_error():
     assert fake_torch.cuda.is_available() is True
 
 
-# ── 18. No network/model download in any test ────────────────────────────────
+# ── 18. Known speaker count forwarding ───────────────────────────────────────
+
+
+def test_msdd_forwards_num_speakers_when_set():
+    from buzz.meeting.speaker_diarization_adapter import WhisperDiarizationRunner
+
+    fake_torch = _fake_torch()
+    mock_instance = MagicMock()
+    mock_instance.diarize.return_value = [(0, 1000, 0)]
+    mock_class = MagicMock(return_value=mock_instance)
+
+    fake_wd = types.ModuleType("whisper_diarization")
+    fake_diar = types.ModuleType("whisper_diarization.diarization")
+    fake_diar.MSDDDiarizer = mock_class
+
+    with patch.dict(
+        sys.modules,
+        {
+            "torch": fake_torch,
+            "whisper_diarization": fake_wd,
+            "whisper_diarization.diarization": fake_diar,
+        },
+    ):
+        runner = WhisperDiarizationRunner(
+            SpeakerDiarizationBackend.MSDD, "cpu", num_speakers=3
+        )
+        turns = runner.diarize(_valid_audio())
+
+    assert len(turns) == 1
+    assert mock_instance.diarize.call_args.kwargs == {"num_speakers": 3}
+
+
+def test_sortformer_ignores_num_speakers():
+    from buzz.meeting.speaker_diarization_adapter import WhisperDiarizationRunner
+
+    fake_torch = _fake_torch()
+    mock_instance = MagicMock()
+    mock_instance.diarize.return_value = [(0, 1000, 0)]
+    mock_class = MagicMock(return_value=mock_instance)
+
+    fake_wd = types.ModuleType("whisper_diarization")
+    fake_diar = types.ModuleType("whisper_diarization.diarization")
+    fake_diar.SortformerDiarizer = mock_class
+
+    with patch.dict(
+        sys.modules,
+        {
+            "torch": fake_torch,
+            "whisper_diarization": fake_wd,
+            "whisper_diarization.diarization": fake_diar,
+        },
+    ):
+        runner = WhisperDiarizationRunner(
+            SpeakerDiarizationBackend.SORTFORMER, "cpu", num_speakers=3
+        )
+        runner.diarize(_valid_audio())
+
+    assert mock_instance.diarize.call_args.kwargs == {}
+
+
+# ── 19. No network/model download in any test ────────────────────────────────
 # All tests above use mocks; no test invokes real model download.
