@@ -824,6 +824,26 @@ def _is_retryable_download_error(exc: requests.RequestException) -> bool:
     return response.status_code == 429 or response.status_code >= 500
 
 
+def _snapshot_retry_delay(exc: Exception, attempt: int) -> int:
+    delay = SNAPSHOT_DOWNLOAD_RETRY_DELAY * (2 ** attempt)
+    # snapshot_download wraps Hub HTTP failures when no local snapshot exists.
+    cause = exc.__cause__ if isinstance(exc, LocalEntryNotFoundError) else exc
+    response = getattr(cause, "response", None)
+    if response is None or response.status_code != 429:
+        return delay
+
+    from huggingface_hub.utils import parse_ratelimit_headers
+
+    limit = parse_ratelimit_headers(response.headers)
+    if limit and limit.remaining == 0:
+        # Allow for rounding at the reset boundary, bounded to one Hub window.
+        return max(delay, min(300, limit.reset_in_seconds + 1))
+    retry_after = response.headers.get("Retry-After", "")
+    if retry_after.isascii() and retry_after.isdigit() and len(retry_after) <= 10:
+        return max(delay, min(300, int(retry_after)))
+    return delay
+
+
 def _snapshot_download_worker(result_queue, repo_id, allow_patterns, cache_dir, etag_timeout, max_workers):
     """Runs snapshot_download in a child process so it can be killed on cancel.
 
@@ -849,7 +869,7 @@ def _snapshot_download_worker(result_queue, repo_id, allow_patterns, cache_dir, 
                 requests.RequestException) as exc:
             last_error = exc
             if attempt < SNAPSHOT_DOWNLOAD_ATTEMPTS - 1:
-                delay = SNAPSHOT_DOWNLOAD_RETRY_DELAY * (2 ** attempt)
+                delay = _snapshot_retry_delay(exc, attempt)
                 logging.warning(
                     "Download of %s failed (attempt %s/%s): %s. Retrying in %ss",
                     repo_id, attempt + 1, SNAPSHOT_DOWNLOAD_ATTEMPTS, exc, delay,

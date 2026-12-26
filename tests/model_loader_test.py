@@ -3,6 +3,7 @@ import os
 import threading
 import time
 import pytest
+import requests
 from unittest.mock import patch, MagicMock, call
 
 from huggingface_hub.errors import LocalEntryNotFoundError
@@ -29,7 +30,29 @@ from buzz.model_loader import (
     is_coreml_supported,
     DOWNLOAD_COMPLETE_MARKER,
     _snapshot_is_complete,
+    _snapshot_download_worker,
 )
+
+
+@pytest.mark.parametrize("status, headers, delay", [
+    (429, {"ratelimit": '"api";r=0;t=139'}, 140),
+    (429, {"Retry-After": "40"}, 40),
+    (429, {"Retry-After": "9999"}, 300),
+    (503, {}, 5),
+])
+def test_snapshot_retry_after_wrapped_http_error(status, headers, delay):
+    response = requests.Response()
+    response.status_code = status
+    response.headers.update(headers)
+    error = LocalEntryNotFoundError("No cached snapshot")
+    error.__cause__ = requests.HTTPError(response=response)
+    result = MagicMock()
+    with patch("buzz.model_loader.huggingface_hub.snapshot_download",
+               side_effect=[error, "/snapshot"]), patch("buzz.model_loader.time.sleep") as sleep:
+        _snapshot_download_worker(result, "org/model", None, None, 60, 1)
+
+    sleep.assert_called_once_with(delay)
+    result.put.assert_called_once_with(("ok", "/snapshot"))
 
 
 class TestModelLoader:

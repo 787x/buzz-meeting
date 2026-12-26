@@ -9,6 +9,7 @@ from pytestqt.qtbot import QtBot
 from buzz.locale import _
 from buzz.model_loader import (
     ModelDownloader,
+    ModelType,
     WhisperModelSize,
     get_expected_whisper_model_size,
     get_whisper_file_path,
@@ -91,6 +92,8 @@ class TestModelsPreferencesWidget:
         )
         qtbot.add_widget(widget)
 
+        widget.findChild(QComboBox).setCurrentText(ModelType.WHISPER.value)
+        assert widget.model.model_type == ModelType.WHISPER
         assert widget.model.get_local_model_path() is None
 
         available_item = widget.model_list_widget.topLevelItem(1)
@@ -137,6 +140,7 @@ class TestModelsPreferencesWidget:
 
     def test_should_show_downloaded_model(self, qtbot, default_model_path):
         widget = ModelsPreferencesWidget()
+        widget.findChild(QComboBox).setCurrentText(ModelType.WHISPER.value)
         widget.show()
         qtbot.add_widget(widget)
 
