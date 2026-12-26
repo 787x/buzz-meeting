@@ -375,6 +375,9 @@ class MeetingAudioTracks:
         with self._condition:
             return self._state
 
+    def live_sources(self):
+        return {role: track.fanout.live_source for role, track in self._tracks.items()}
+
     def start(self) -> None:
         with self._condition:
             if self._state != MeetingAudioTracksState.CREATED:

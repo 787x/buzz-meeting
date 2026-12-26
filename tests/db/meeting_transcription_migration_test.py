@@ -370,7 +370,7 @@ def test_migration_from_pr11_adds_empty_word_table_and_preserves_v1(
         database.execute(
             "SELECT * FROM meeting_final_transcription WHERE id = 'pr11-v1'"
         ).fetchone()
-        == old_generation
+        == (*old_generation, 0)
     )
     migrated_tracks = database.execute(
         "SELECT * FROM meeting_final_transcription_track ORDER BY role"

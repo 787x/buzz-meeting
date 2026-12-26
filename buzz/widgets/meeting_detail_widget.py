@@ -8,10 +8,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QFileDialog,
+    QInputDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -22,6 +24,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSpinBox,
     QSplitter,
     QTableView,
     QTableWidget,
@@ -32,7 +35,12 @@ from PyQt6.QtWidgets import (
 )
 
 from buzz.locale import _
-from buzz.meeting.final_transcription import FinalTranscriptionStatus
+from buzz.settings.settings import Settings
+from buzz.meeting.record_edits import current_lines, read_edits, save_edits
+from buzz.meeting.final_transcription import (
+    FinalTranscriptionConfig,
+    FinalTranscriptionStatus,
+)
 from buzz.meeting.meeting_audio_tracks import MeetingTrackRole
 from buzz.meeting.meeting_detail import (
     MeetingDetailError,
@@ -146,6 +154,18 @@ class MeetingSpeakerWordTableModel(QAbstractTableModel):
         )[index.column()]
 
 
+class TranscriptView(QPlainTextEdit):
+    play_line = pyqtSignal()
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and not self.textCursor().hasSelection()
+        ):
+            self.play_line.emit()
+
+
 class MeetingDetailWidget(QWidget):
     """One reusable detail window; every refresh re-reads all aggregates."""
 
@@ -214,9 +234,32 @@ class MeetingDetailWidget(QWidget):
         transcript_group = QGroupBox(_("Final Transcript"), self)
         transcript_layout = QVBoxLayout(transcript_group)
         self.transcript_state_label = QLabel(transcript_group)
-        self.transcript_edit = QPlainTextEdit(transcript_group)
+        self.transcript_edit = TranscriptView(transcript_group)
+        self.transcript_edit.play_line.connect(self._play_line)
+        self.transcript_edit.setCenterOnScroll(True)
+        actions = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText(_("Find text (Enter)"))
+        self.search.returnPressed.connect(self._find_text)
+        actions.addWidget(self.search)
+        self.correct_button = QPushButton(_("Correct line"))
+        self.correct_button.clicked.connect(self._correct_line)
+        actions.addWidget(self.correct_button)
+        self.line_speaker = QComboBox()
+        actions.addWidget(self.line_speaker)
+        self.assign_lines = QPushButton(_("Assign selection"))
+        self.assign_lines.clicked.connect(self._assign_lines)
+        actions.addWidget(self.assign_lines)
+        self.export_button = QPushButton(_("Export TXT"))
+        self.export_button.clicked.connect(self._export_record)
+        actions.addWidget(self.export_button)
+        transcript_layout.addLayout(actions)
+        self.record_player = QVBoxLayout()
+        transcript_layout.addLayout(self.record_player)
         self.transcript_edit.setReadOnly(True)
         transcript_layout.addWidget(self.transcript_state_label)
+        self.progress_label = QLabel()
+        transcript_layout.addWidget(self.progress_label)
         self.retry_transcription_button = QPushButton(
             _("Retry final transcription"), transcript_group
         )
@@ -224,7 +267,19 @@ class MeetingDetailWidget(QWidget):
             self._final_transcription is not None
         )
         self.retry_transcription_button.clicked.connect(self._retry_transcription)
-        transcript_layout.addWidget(self.retry_transcription_button)
+        versions = QHBoxLayout()
+        self.versions = QComboBox()
+        self.versions.activated.connect(self._version_changed)
+        self.version_id = None
+        versions.addWidget(self.versions)
+        self.reprocess_button = QPushButton(_("Transcribe again…"))
+        self.reprocess_button.clicked.connect(self._reprocess)
+        versions.addWidget(self.reprocess_button)
+        versions.addWidget(self.retry_transcription_button)
+        self.cancel_button = QPushButton(_("Cancel transcription"))
+        self.cancel_button.clicked.connect(self._cancel_transcription)
+        versions.addWidget(self.cancel_button)
+        transcript_layout.addLayout(versions)
         transcript_layout.addWidget(self.transcript_edit)
 
         review_group = QGroupBox(_("Speaker Review"), self)
@@ -238,6 +293,12 @@ class MeetingDetailWidget(QWidget):
         self.generate_review_button.clicked.connect(self._generate_review)
         self.generation_status_label = QLabel(review_group)
         self.generation_status_label.setWordWrap(True)
+        self.count = QSpinBox()
+        self.count.setRange(0, 20)
+        self.count.setSpecialValueText(_("Auto"))
+        self.count.setPrefix(_("Speakers per track: "))
+        self.count.setVisible(self._speaker_generation is not None)
+        review_layout.addWidget(self.count)
         review_layout.addWidget(self.generate_review_button)
         review_layout.addWidget(self.generation_status_label)
 
@@ -326,6 +387,7 @@ class MeetingDetailWidget(QWidget):
         self.tabs.addTab(info, _("Info"))
 
     def open_meeting(self, meeting_id: uuid.UUID) -> None:
+        self.version_id = None
         if meeting_id != self._current_meeting_id:
             self.tabs.setCurrentIndex(0)
         self._current_meeting_id = meeting_id
@@ -342,7 +404,10 @@ class MeetingDetailWidget(QWidget):
         self._snapshot = None
         self._clear_presentation()
         try:
-            snapshot = self._detail_service.load(meeting_id)
+            if self.version_id:
+                snapshot = self._detail_service.load(meeting_id, self.version_id)
+            else:
+                snapshot = self._detail_service.load(meeting_id)
         except MeetingDetailNotFoundError:
             self.state_label.setText(_("Meeting not found."))
             return
@@ -357,6 +422,20 @@ class MeetingDetailWidget(QWidget):
             logging.exception("Could not load meeting detail")
             self.state_label.setText(_("Could not load meeting."))
             return
+        self.setWindowTitle(_("Meeting Details"))
+        if snapshot.meeting.microphone:
+            folder = snapshot.meeting.microphone.path.parent
+            try:
+                self.setWindowTitle((folder / "title.txt").read_text(encoding="utf8"))
+            except (OSError, ValueError):
+                pass
+            if not snapshot.transcript or not snapshot.transcript.segments:
+                try:
+                    self.transcript_edit.setPlainText(
+                        (folder / "captions.txt").read_text(encoding="utf8")
+                    )
+                except (OSError, ValueError):
+                    pass
         self._snapshot = snapshot
         self.state_label.clear()
         self._render(snapshot)
@@ -365,6 +444,11 @@ class MeetingDetailWidget(QWidget):
         self.generate_review_button.setEnabled(False)
         self.generation_status_label.clear()
         self.retry_transcription_button.setEnabled(False)
+        self.cancel_button.hide()
+        self.reprocess_button.setVisible(False)
+        self.progress_label.clear()
+        self.versions.clear()
+        self.versions.hide()
         self.state_label.clear()
         for label in (
             self.date_value,
@@ -379,6 +463,10 @@ class MeetingDetailWidget(QWidget):
             label.clear()
         self.audio_table.setRowCount(0)
         self.transcript_edit.clear()
+        self.line_speaker.clear()
+        self._lines = []
+        for button in (self.correct_button, self.assign_lines, self.export_button):
+            button.setEnabled(False)
         self.speaker_list.clear()
         self.name_edit.clear()
         self.merge_target_combo.clear()
@@ -427,14 +515,69 @@ class MeetingDetailWidget(QWidget):
             for column, value in enumerate(values):
                 self.audio_table.setItem(row, column, QTableWidgetItem(value))
 
+    def _version_changed(self, index):
+        self.version_id = self.versions.itemData(index)
+        self.refresh()
+
+    def _cancel_transcription(self):
+        self.cancel_button.setEnabled(False)
+        self._final_transcription.cancel(self._snapshot.meeting)
+
+    def _reprocess(self):
+        size, ok = QInputDialog.getItem(
+            self,
+            _("New transcript"),
+            _("Local Faster Whisper model (previous versions are kept)"),
+            ["TINY", "BASE", "SMALL", "MEDIUM", "LARGEV3"],
+            2,
+            False,
+        )
+        if ok:
+            self.version_id = None
+            self._final_transcription.reprocess(
+                self._current_meeting_id,
+                FinalTranscriptionConfig(profile_version=2, whisper_model_size=size),
+            )
+
     def _render_transcript(self, snapshot: MeetingDetailSnapshot) -> None:
         generation = snapshot.final_generation
+        if self._final_transcription and generation:
+            history = self._detail_service.history(self._current_meeting_id)
+            self.versions.addItem(_("Current transcript"), None)
+            for identity, created in history[1:]:
+                self.versions.addItem(str(created), uuid.UUID(identity))
+            self.versions.setVisible(len(history) > 1)
+            if self.version_id:
+                self.versions.setCurrentIndex(self.versions.findData(self.version_id))
+            self.cancel_button.setEnabled(True)
+            self.cancel_button.setVisible(
+                not self.version_id
+                and bool(self._final_transcription.pending)
+                and generation.status
+                in (
+                    FinalTranscriptionStatus.QUEUED,
+                    FinalTranscriptionStatus.IN_PROGRESS,
+                )
+            )
+            self.reprocess_button.setVisible(not self.version_id)
+            self.reprocess_button.setEnabled(not self._final_transcription.pending)
+        upgrade = generation is None or generation.profile_version == 1
+        self.retry_transcription_button.setText(
+            _("Start transcription")
+            if generation is None
+            else _("Transcribe with speaker timing")
+            if upgrade
+            else _("Retry final transcription")
+        )
         self.retry_transcription_button.setEnabled(
             self._final_transcription is not None
+            and not self.version_id
             and not self._final_transcription.pending
-            and generation is not None
-            and generation.status
-            in (FinalTranscriptionStatus.FAILED, FinalTranscriptionStatus.PARTIAL)
+            and (
+                upgrade
+                or generation.status
+                in (FinalTranscriptionStatus.FAILED, FinalTranscriptionStatus.PARTIAL)
+            )
         )
         state = snapshot.transcript_state
         if state is MeetingDetailTranscriptState.NOT_AVAILABLE:
@@ -455,16 +598,148 @@ class MeetingDetailWidget(QWidget):
             FinalTranscriptionStatus.PARTIAL: _("Partial"),
             FinalTranscriptionStatus.FAILED: _("Failed"),
         }
+        completed = sum(track.status.name == "COMPLETED" for track in generation.tracks)
+        details = [t.error_message for t in generation.tracks if t.error_message]
         self.transcript_state_label.setText(labels[generation.status])
-        if snapshot.transcript is not None:
-            self.transcript_edit.setPlainText(
-                "\n\n".join(segment.text for segment in snapshot.transcript.segments)
+        self.progress_label.setWordWrap(True)
+        self.progress_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.progress_label.setText(
+            f"{completed}/{len(generation.tracks)} tracks  " + " ".join(details)[:300]
+        )
+        if snapshot.transcript is not None and snapshot.transcript.segments:
+            try:
+                self._edits = read_edits(snapshot)
+            except (ValueError, OSError):
+                self.transcript_state_label.setText(
+                    _("Corrections unavailable. Showing original.")
+                )
+                self.transcript_edit.setPlainText(
+                    "\n".join(s.text for s in snapshot.transcript.segments)
+                )
+                return
+            self._lines = list(current_lines(snapshot, self._edits))
+            self.line_speaker.addItem(_("Unknown"), None)
+            if snapshot.speaker_review:
+                for speaker in snapshot.speaker_review.speakers:
+                    self.line_speaker.addItem(_speaker_label(speaker), speaker.id)
+            self.assign_lines.setEnabled(bool(self._lines and snapshot.speaker_review))
+            self.correct_button.setEnabled(bool(self._lines))
+            self.export_button.setEnabled(bool(self._lines))
+            lines = []
+            for segment, (text, speaker, confirmed) in zip(
+                snapshot.transcript.segments, self._lines
+            ):
+                seconds = max(0, segment.start_ns // 1_000_000_000)
+                stamp = f"{seconds//3600:02}:{seconds//60%60:02}:{seconds%60:02}"
+                label = _speaker_label(speaker) if speaker else _("Unknown")
+                if speaker and not confirmed:
+                    label += _(" (auto)")
+                source = (
+                    _("Mic")
+                    if segment.source_role is MeetingTrackRole.MICROPHONE
+                    else _("Remote")
+                )
+                lines.append(
+                    f"{stamp}  {source} · {label}   " + " ".join(text.splitlines())
+                )
+            self.transcript_edit.setPlainText("\n".join(lines))
+
+    def _find_text(self):
+        if not self.transcript_edit.find(self.search.text()):
+            self.transcript_edit.moveCursor(
+                self.transcript_edit.textCursor().MoveOperation.Start
             )
+            self.transcript_edit.find(self.search.text())
+
+    def _save_lines(self, rows, field, value):
+        try:
+            save_edits(self._snapshot, self._edits, rows, field, value)
+        except (ValueError, OSError) as exc:
+            self.state_label.setText(str(exc))
+            return
+        self.refresh()
+        cursor = self.transcript_edit.textCursor()
+        cursor.setPosition(
+            self.transcript_edit.document().findBlockByNumber(rows[0]).position()
+        )
+        self.transcript_edit.setTextCursor(cursor)
+
+    def _correct_line(self):
+        row = self.transcript_edit.textCursor().blockNumber()
+        value, ok = QInputDialog.getMultiLineText(
+            self, _("Correct transcript"), _("Text (saved on OK)"), self._lines[row][0]
+        )
+        if ok and value.strip():
+            self._save_lines([row], "text", value.strip())
+
+    def _assign_lines(self):
+        cursor = self.transcript_edit.textCursor()
+        doc = self.transcript_edit.document()
+        first = doc.findBlock(cursor.selectionStart()).blockNumber()
+        last = doc.findBlock(
+            max(cursor.selectionStart(), cursor.selectionEnd() - 1)
+        ).blockNumber()
+        self._mutate(
+            self._speaker_reviews.assign_segments,
+            self._review().id,
+            self._snapshot.transcript.segments[first : last + 1],
+            self.line_speaker.currentData(),
+        )
+
+    def _export_record(self):
+        path, _filter = QFileDialog.getSaveFileName(
+            self, _("Export transcript"), "meeting.txt", "Text (*.txt)"
+        )
+        if path:
+            try:
+                destination = Path(path)
+                if destination.suffix.lower() != ".txt":
+                    destination = Path(path + ".txt")
+                with destination.open("x", encoding="utf8") as stream:
+                    stream.write(self.transcript_edit.toPlainText())
+            except OSError as exc:
+                self.state_label.setText(str(exc))
+
+    def _play_line(self):
+        if not self._lines:
+            return
+        segment = self._snapshot.transcript.segments[
+            self.transcript_edit.textCursor().blockNumber()
+        ]
+        meeting = self._snapshot.meeting
+        track = (
+            meeting.microphone
+            if segment.source_role is MeetingTrackRole.MICROPHONE
+            else meeting.remote
+        )
+        if not track or not track.asset_exists_at_load:
+            self.state_label.setText(_("Recording unavailable"))
+            return
+        self._stop_preview()
+        player = self._preview_player_factory(track.path)
+        self._preview_player = player
+        if isinstance(player, QWidget):
+            self.record_player.addWidget(player)
+            player.show()
+        player.set_range((segment.local_start_ms, segment.local_end_ms))
+        player.toggle_play()
 
     def _retry_transcription(self):
-        if self._snapshot is None or self._snapshot.final_generation is None:
+        if self._snapshot is None:
             return
-        self._final_transcription.retry(self._snapshot.final_generation.generation_id)
+        generation = self._snapshot.final_generation
+        if generation is None or generation.profile_version == 1:
+            self._final_transcription.request(
+                self._current_meeting_id,
+                FinalTranscriptionConfig(
+                    profile_version=2,
+                    whisper_model_size=Settings().value(
+                        Settings.Key.MEETING_MODEL_SIZE, "SMALL"
+                    ),
+                ),
+            )
+        else:
+            self._final_transcription.retry(generation.generation_id)
         self.retry_transcription_button.setEnabled(False)
 
     def _render_review(self, snapshot: MeetingDetailSnapshot) -> None:
@@ -502,6 +777,7 @@ class MeetingDetailWidget(QWidget):
         controller = self._speaker_generation
         self.generate_review_button.setEnabled(
             controller is not None
+            and not self.version_id
             and not controller.closing
             and not controller.busy
             and self._snapshot is not None
@@ -518,7 +794,12 @@ class MeetingDetailWidget(QWidget):
             self._speaker_generation is not None
             and self._current_meeting_id is not None
         ):
-            self._speaker_generation.submit(self._current_meeting_id)
+            if self.count.value():
+                self._speaker_generation.submit(
+                    self._current_meeting_id, self.count.value()
+                )
+            else:
+                self._speaker_generation.submit(self._current_meeting_id)
 
     def _generation_changed(self, meeting_id):
         if meeting_id == self._current_meeting_id:

@@ -248,6 +248,32 @@ class QSqlMeetingSpeakerRepository:
 
         self._transaction("merge_speakers", write)
 
+    def assign_segments(self, review_id, selections, speaker_id, mutation):
+        def write():
+            for role, ordinals in selections.items():
+                for index in range(0, len(ordinals), 500):
+                    chunk = ordinals[index:index+500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    self._execute(
+                        f"""
+                        INSERT INTO meeting_speaker_word_override
+                            (review_id, role, word_ordinal, reviewed_speaker_id)
+                        SELECT a.review_id, a.role, a.word_ordinal, ?
+                        FROM meeting_speaker_word_attribution a
+                        JOIN meeting_final_transcription_word w
+                          ON w.generation_id = a.source_generation_id
+                         AND w.role = a.role AND w.ordinal = a.word_ordinal
+                        WHERE a.review_id = ? AND a.role = ?
+                          AND w.segment_ordinal IN ({placeholders})
+                        ON CONFLICT (review_id, role, word_ordinal)
+                        DO UPDATE SET reviewed_speaker_id = excluded.reviewed_speaker_id
+                        """,
+                        (speaker_id, review_id, role, *chunk),
+                    )
+            self._update_header(review_id, mutation)
+
+        self._transaction("assign_segments", write)
+
     def set_word_override(
         self,
         review_id: str,

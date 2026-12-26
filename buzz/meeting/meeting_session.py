@@ -31,6 +31,7 @@ class MeetingRemoteSourceKind(Enum):
 
     SYSTEM = auto()
     APPLICATION = auto()
+    MICROPHONE_ONLY = auto()
 
 
 class MeetingSessionState(Enum):

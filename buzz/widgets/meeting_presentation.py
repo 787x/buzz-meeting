@@ -32,6 +32,7 @@ def format_duration(seconds: float | None) -> str:
 
 def format_remote_source(value: MeetingRemoteSourceKind) -> str:
     return {
+        MeetingRemoteSourceKind.MICROPHONE_ONLY: _("Microphone only"),
         MeetingRemoteSourceKind.SYSTEM: _("System audio"),
         MeetingRemoteSourceKind.APPLICATION: _("Application audio"),
     }[value]

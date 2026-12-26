@@ -185,6 +185,13 @@ class MeetingTrackTranscriber(QObject):
 
         self._thread.start()
 
+    def cancel_current(self):
+        """Only accept new work after the previous worker has been joined."""
+        if not self.shutdown(0):
+            return False
+        self._shutdown_requested = False
+        return True
+
     def shutdown(self, timeout_ms: int = 10000) -> bool:
         """Cancel permanently and wait at most timeout_ms for owned workers.
 

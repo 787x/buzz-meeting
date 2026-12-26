@@ -21,7 +21,7 @@ from buzz.meeting.meeting_storage import (
     StoredMeetingAudioTrack,
     StoredMeetingTimingAnchor,
 )
-from buzz.meeting.meeting_session import MeetingSessionState
+from buzz.meeting.meeting_session import MeetingRemoteSourceKind, MeetingSessionState
 
 logger = logging.getLogger(__name__)
 
@@ -912,6 +912,9 @@ class FinalTranscriptionReadService:
         gen_rec, track_recs, _, _ = result
         return assemble_generation(gen_rec, track_recs)
 
+    def history(self, meeting_id):
+        return self._repository.history(str(meeting_id))
+
     def load_generation_for_meeting(
         self,
         meeting_id: uuid.UUID,
@@ -1294,6 +1297,15 @@ class FinalTranscriptionService:
         # Create generation
         return self._create_generation(meeting_id, stored, config)
 
+    def reprocess(self, meeting_id, config):
+        stored = self._load_meeting(meeting_id)
+        if stored is None or stored.state is not MeetingSessionState.COMPLETED:
+            raise FinalTranscriptionEligibilityError("Recording not ready")
+        existing = self._repository.find_generation_by_key(str(meeting_id), config.profile_version)
+        if existing and not is_terminal(decode_generation_status(existing.status)):
+            raise FinalTranscriptionStateError("Transcription already running")
+        return self._create_generation(meeting_id, stored, config)
+
     def retry(
         self,
         generation_id: uuid.UUID,
@@ -1461,6 +1473,9 @@ class FinalTranscriptionService:
         any_queued = False
 
         for role in _ROLE_ORDER:
+            if (role is MeetingTrackRole.REMOTE and
+                    stored.remote_source_kind is MeetingRemoteSourceKind.MICROPHONE_ONLY):
+                continue
             audio_track = self._get_track(stored, role)
             if audio_track is None:
                 reason = "track data missing"

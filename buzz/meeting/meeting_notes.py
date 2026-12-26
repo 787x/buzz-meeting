@@ -35,6 +35,7 @@ from buzz.meeting.portable_ai_response import import_structured_ai_meeting_respo
 from buzz.meeting.portable_ai_response_repair import (
     import_repaired_structured_ai_meeting_response,
 )
+from buzz.meeting.record_edits import current_lines, read_edits
 from buzz.meeting.meeting_minutes_export import (
     MeetingMinutesMetadata,
     write_meeting_minutes_markdown,
@@ -111,27 +112,18 @@ def assemble(snapshot: MeetingDetailSnapshot) -> NotesContext:
         or review.source_profile_version != generation.profile_version
     ):
         review = None
-    names = (
-        {}
-        if review is None
-        else {speaker.id: speaker.display_name for speaker in review.speakers}
-    )
-    assignments = {}
-    if review is not None:
-        for word in review.words:
-            key = (word.word.source_role, word.word.source_segment_ordinal)
-            assignments.setdefault(key, set()).add(
-                word.effective_speaker_id if word.overridden else None
-            )
+    try:
+        edits = read_edits(snapshot)
+    except (ValueError, OSError) as exc:
+        raise NotesError("Cannot read meeting corrections.") from exc
     entries = []
-    for segment in transcript.segments:
-        ids = assignments.get(
-            (segment.source_role, segment.source_track_ordinal), set()
-        )
-        name = names.get(next(iter(ids))) if len(ids) == 1 and None not in ids else None
+    for segment, (text, speaker, confirmed) in zip(
+        transcript.segments, current_lines(snapshot, edits)
+    ):
+        name = speaker.display_name if speaker and confirmed and review else None
         entries.append(
             MeetingSummaryTranscriptEntry(
-                segment.text,
+                text,
                 segment.start_ns,
                 segment.end_ns,
                 name if name is not None and name.strip() else None,
@@ -177,6 +169,13 @@ class MeetingNotesService:
             return None
         if snapshot.speaker_review_state is RS.STALE:
             return MeetingSummaryFreshness.STALE
+        try:
+            from datetime import datetime
+            updated = read_edits(snapshot).get("updated")
+            if updated and datetime.fromisoformat(updated) > artifact.created_at:
+                return MeetingSummaryFreshness.STALE
+        except (OSError, ValueError, TypeError):
+            return None
         return check_freshness(
             artifact, snapshot.final_generation, snapshot.speaker_review
         )

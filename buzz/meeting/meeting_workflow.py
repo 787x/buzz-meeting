@@ -189,6 +189,7 @@ class MeetingWorkflow:
         self._session_id: Optional[uuid.UUID] = None
         self._pending_snapshot: Optional[MeetingSessionSnapshot] = None
         self._pending_audio: Optional[MeetingAudioTracksResult] = None
+        self.live_inputs = None
         self._paths: Optional[MeetingStoragePaths] = None
         # Persistence guard (guarded by _lock):
         self._persisting = False
@@ -315,6 +316,7 @@ class MeetingWorkflow:
 
         snapshot = session.snapshot()
         with self._lock:
+            self.live_inputs = (paths.directory, tracks.live_sources())
             self._state = MeetingWorkflowState.ACTIVE
 
         return MeetingWorkflowStartResult(
@@ -539,6 +541,7 @@ class MeetingWorkflow:
         self._session_id = None
         self._pending_snapshot = None
         self._pending_audio = None
+        self.live_inputs = None
         self._paths = None
         self._persisted_snapshot = None
 

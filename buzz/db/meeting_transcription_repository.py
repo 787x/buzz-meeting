@@ -56,6 +56,14 @@ class QSqlMeetingTranscriptionRepository:
         if not self._database.transaction():
             raise self._db_error("Could not begin create_generation transaction")
         try:
+            latest = self._execute(
+                "SELECT COALESCE(MAX(revision), -1) FROM meeting_final_transcription "
+                "WHERE meeting_id = ? AND profile_version = ?",
+                (meeting_id, config.profile_version),
+            )
+            latest.next()
+            revision = int(latest.value(0)) + 1
+            latest.finish()
             config_fields = encode_config(config)
             self._execute(
                 """
@@ -63,8 +71,8 @@ class QSqlMeetingTranscriptionRepository:
                     id, meeting_id, profile_version, status,
                     config_model_type, config_whisper_model_size,
                     config_hugging_face_model_id, config_language,
-                    error_message, time_created, time_started, time_completed
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    error_message, time_created, time_started, time_completed, revision
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     generation_id,
@@ -78,7 +86,7 @@ class QSqlMeetingTranscriptionRepository:
                     None,
                     time_created,
                     None,
-                    time_completed,
+                    time_completed, revision,
                 ),
             )
             for track in tracks:
@@ -111,6 +119,17 @@ class QSqlMeetingTranscriptionRepository:
                 commit_unknown=True,
             )
 
+    def history(self, meeting_id):
+        query = self._execute(
+            "SELECT id, time_created FROM meeting_final_transcription "
+            "WHERE meeting_id = ? ORDER BY profile_version DESC, revision DESC",
+            (meeting_id,),
+        )
+        result = []
+        while query.next():
+            result.append((query.value(0), query.value(1)))
+        return result
+
     def find_generation_by_key(
         self,
         meeting_id: str,
@@ -124,7 +143,7 @@ class QSqlMeetingTranscriptionRepository:
                    config_hugging_face_model_id, config_language,
                    error_message, time_created, time_started, time_completed
             FROM meeting_final_transcription
-            WHERE meeting_id = ? AND profile_version = ?
+            WHERE meeting_id = ? AND profile_version = ? ORDER BY revision DESC LIMIT 1
             """,
             (meeting_id, profile_version),
         )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -11,6 +12,8 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QPlainTextEdit,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -26,6 +29,8 @@ from buzz.audio_capture.windows_application_targets import (
 from buzz.audio_capture.windows_process_source import WindowsProcessAudioSource
 from buzz.audio_capture.windows_system_source import WindowsSystemAudioSource
 from buzz.meeting.final_transcription import FinalTranscriptionConfig
+from buzz.settings.settings import Settings
+from buzz.meeting.live_preview import LivePreview, UnusedRemote
 from buzz.meeting.meeting_session import MeetingRemoteSourceKind
 from buzz.meeting.meeting_workflow import MeetingWorkflowState
 from buzz.widgets.application_audio_target_combo_box import (
@@ -40,7 +45,9 @@ class MeetingCaptureWidget(QWidget):
     def __init__(self, controller, parent=None):
         super().__init__(parent, Qt.WindowType.Window)
         self.controller = controller
-        self.config = FinalTranscriptionConfig(whisper_model_size="SMALL")
+        self.config = FinalTranscriptionConfig(
+            profile_version=2, whisper_model_size="SMALL"
+        )
         self._close_pending = False
         self._started_at = None
         self.setWindowTitle("New Meeting")
@@ -48,11 +55,23 @@ class MeetingCaptureWidget(QWidget):
         self.remote = QComboBox(self)
         self.remote.addItem("System Audio", MeetingRemoteSourceKind.SYSTEM)
         self.remote.addItem("Application Audio", MeetingRemoteSourceKind.APPLICATION)
+        self.remote.addItem("Microphone only", MeetingRemoteSourceKind.MICROPHONE_ONLY)
+        self.title = QLineEdit()
+        self.title.setPlaceholderText("Meeting name (defaults to date and time)")
+        self.preview = None
         self.target = ApplicationAudioTargetComboBox(self)
         self.refresh_targets = QPushButton("Refresh applications", self)
         self.model_size = QComboBox(self)
         self.model_size.addItems(["TINY", "BASE", "SMALL", "MEDIUM", "LARGEV3"])
-        self.model_size.setCurrentText("SMALL")
+        self.settings = Settings()
+        self.model_size.setCurrentText(
+            self.settings.value(Settings.Key.MEETING_MODEL_SIZE, "SMALL")
+        )
+        self.model_size.activated.connect(
+            lambda: self.settings.set_value(
+                Settings.Key.MEETING_MODEL_SIZE, self.model_size.currentText()
+            )
+        )
         self.model_help = QLabel(
             "Final transcription runs after the recording is saved. "
             "If the model is unavailable, the recording remains saved "
@@ -88,6 +107,7 @@ class MeetingCaptureWidget(QWidget):
         layout = QVBoxLayout(self)
         self.setup_group = QGroupBox("Recording Setup", self)
         setup_layout = QFormLayout(self.setup_group)
+        setup_layout.addRow("Meeting name", self.title)
         setup_layout.addRow("Microphone", self.microphone)
         setup_layout.addRow("Meeting audio", self.remote)
         self.application_label = QLabel("Application", self)
@@ -109,6 +129,13 @@ class MeetingCaptureWidget(QWidget):
         recording_layout.addWidget(self.elapsed_label)
         recording_layout.addWidget(self.status_label)
         recording_layout.addWidget(self.error_label)
+        self.levels = QLabel()
+        self.captions = QPlainTextEdit()
+        self.captions.setReadOnly(True)
+        self.captions.setMaximumBlockCount(250)
+        self.captions.setMaximumHeight(110)
+        recording_layout.addWidget(self.levels)
+        recording_layout.addWidget(self.captions)
         actions = QHBoxLayout()
         actions.addWidget(self.start_button)
         actions.addWidget(self.stop_button)
@@ -119,7 +146,13 @@ class MeetingCaptureWidget(QWidget):
         # Nested form layouts can underestimate the height of a wrapping label
         # when the application audio controls appear under the Windows style.
         help_width = self.minimumWidth()
-        for container in (layout, setup_layout, final_layout, self.setup_group, final_group):
+        for container in (
+            layout,
+            setup_layout,
+            final_layout,
+            self.setup_group,
+            final_group,
+        ):
             margins = container.contentsMargins()
             help_width -= margins.left() + margins.right()
         self.model_help.setMinimumHeight(self.model_help.heightForWidth(help_width))
@@ -165,6 +198,8 @@ class MeetingCaptureWidget(QWidget):
             kind = self.remote.currentData()
             if kind is MeetingRemoteSourceKind.SYSTEM:
                 remote = WindowsSystemAudioSource()
+            elif kind is MeetingRemoteSourceKind.MICROPHONE_ONLY:
+                remote = UnusedRemote()
             else:
                 target = self.target.selected_target
                 if target is None or not validate_windows_application_audio_target(
@@ -175,7 +210,7 @@ class MeetingCaptureWidget(QWidget):
                     )
                 remote = WindowsProcessAudioSource(process_id=target.capture_pid)
             self.config = FinalTranscriptionConfig(
-                whisper_model_size=self.model_size.currentText()
+                profile_version=2, whisper_model_size=self.model_size.currentText()
             )
             self.controller.start(microphone, remote, kind)
         except Exception as exc:
@@ -184,6 +219,39 @@ class MeetingCaptureWidget(QWidget):
 
     def _render(self):
         active = self.controller.active
+        self.title.setEnabled(not active)
+        recording = self.controller.status.startswith("Recording")
+        if not recording and self.preview:
+            self.preview.done.set()
+            self.preview = None
+        if self.controller.status == "Starting…":
+            self.captions.clear()
+            self.levels.clear()
+        inputs = getattr(self.controller.workflow, "live_inputs", None)
+        if recording and inputs and self.preview is None:
+            folder, sources = inputs
+            if self.remote.currentData() is MeetingRemoteSourceKind.MICROPHONE_ONLY:
+                sources = {k: v for k, v in sources.items() if k.name == "MICROPHONE"}
+            self.preview = LivePreview(
+                folder,
+                sources,
+                self.model_size.currentText(),
+                self.title.text().strip()
+                or datetime.now().strftime("Meeting %Y-%m-%d %H.%M"),
+            )
+        if self.preview:
+            meters = []
+            for key in self.preview.segmenters:
+                last, peak = self.preview.levels.get(key, (0, 0))
+                meters.append(
+                    f"{key}: {min(100, int(100*peak))}%"
+                    if time.monotonic() - last < 2
+                    else f"{key}: no input"
+                )
+            self.levels.setText("   ".join(meters))
+            self.captions.setPlaceholderText(self.preview.status)
+            while self.preview.lines:
+                self.captions.appendPlainText(self.preview.lines.popleft())
         for widget in (self.microphone, self.remote, self.model_size):
             widget.setEnabled(not active)
         application = self.remote.currentData() is MeetingRemoteSourceKind.APPLICATION

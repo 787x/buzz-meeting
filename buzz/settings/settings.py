@@ -19,6 +19,7 @@ class Settings:
 
     class Key(enum.Enum):
         RECORDING_TRANSCRIBER_TASK = "recording-transcriber/task"
+        MEETING_MODEL_SIZE = "meeting/model-size"
         RECORDING_TRANSCRIBER_MODEL = "recording-transcriber/model"
         RECORDING_TRANSCRIBER_LANGUAGE = "recording-transcriber/language"
         RECORDING_TRANSCRIBER_INITIAL_PROMPT = "recording-transcriber/initial-prompt"

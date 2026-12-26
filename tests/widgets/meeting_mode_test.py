@@ -286,8 +286,8 @@ def test_capture_controls_build_selected_sources(
     )
     validate = Mock(return_value=True)
     monkeypatch.setattr(prefix + "validate_windows_application_audio_target", validate)
+    capture.remote.setCurrentIndex(capture.remote.findData(kind))
     if kind is MeetingRemoteSourceKind.APPLICATION:
-        capture.remote.setCurrentIndex(1)
         capture.target.setCurrentIndex(1)
     capture.start_button.click()
     qtbot.waitUntil(lambda: mode[0].status == "Recording")
@@ -297,6 +297,9 @@ def test_capture_controls_build_selected_sources(
             validate.assert_called_once_with(target)
             application_factory.assert_called_once_with(process_id=3)
             system_factory.assert_not_called()
+        elif kind is MeetingRemoteSourceKind.MICROPHONE_ONLY:
+            system_factory.assert_not_called()
+            application_factory.assert_not_called()
         else:
             system_factory.assert_called_once_with()
             application_factory.assert_not_called()

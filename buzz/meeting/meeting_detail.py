@@ -116,7 +116,10 @@ class MeetingDetailService:
         self._reader = final_transcription_reader
         self._speaker_reviews = speaker_review_service
 
-    def load(self, session_id: uuid.UUID) -> MeetingDetailSnapshot:
+    def history(self, session_id):
+        return self._reader.history(session_id)
+
+    def load(self, session_id: uuid.UUID, generation_id=None) -> MeetingDetailSnapshot:
         try:
             meeting = self._meeting_storage.load(session_id)
         except MeetingStorageDecodeError as exc:
@@ -134,9 +137,14 @@ class MeetingDetailService:
         transcript: MeetingTranscript | None = None
         transcript_state = MeetingDetailTranscriptState.NOT_AVAILABLE
         try:
-            generation = self._reader.load_generation_for_meeting(session_id, 2)
-            if generation is None:
-                generation = self._reader.load_generation_for_meeting(session_id, 1)
+            if generation_id is not None:
+                generation = self._reader.load_generation(generation_id)
+                if generation is None or generation.meeting_id != session_id:
+                    raise MeetingDetailNotFoundError("Transcript version not found")
+            else:
+                generation = self._reader.load_generation_for_meeting(session_id, 2)
+                if generation is None:
+                    generation = self._reader.load_generation_for_meeting(session_id, 1)
             if generation is not None:
                 transcript = self._reader.load_transcript(generation.generation_id)
                 transcript_state = MeetingDetailTranscriptState.AVAILABLE

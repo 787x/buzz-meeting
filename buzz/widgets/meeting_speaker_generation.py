@@ -54,13 +54,15 @@ def _decode_audio(path):
     return SpeakerDiarizationAudio(decode_audio(str(path), sampling_rate=16000), 16000)
 
 
-def _diarization_service(force_cpu):
+def _diarization_service(force_cpu, count=None):
     import torch
 
     device = "cuda" if torch.cuda.is_available() and not force_cpu else "cpu"
     # Preserve the legacy dialog's default; there is no meeting-specific setting.
     return SpeakerDiarizationService(
-        WhisperDiarizationRunner(SpeakerDiarizationBackend.MSDD, device)
+        WhisperDiarizationRunner(SpeakerDiarizationBackend.MSDD, device, count)
+        if count
+        else WhisperDiarizationRunner(SpeakerDiarizationBackend.MSDD, device)
     )
 
 
@@ -176,7 +178,7 @@ class MeetingSpeakerGeneration(QObject):
         self._status_meeting, self._status = meeting_id, message
         self.changed.emit(meeting_id)
 
-    def submit(self, meeting_id):
+    def submit(self, meeting_id, count=None):
         self._owner()
         if self.closing or self.busy:
             return False
@@ -200,7 +202,12 @@ class MeetingSpeakerGeneration(QObject):
             ).lower() == "true" or Settings().value(Settings.Key.FORCE_CPU, False)
             self.worker_thread = QThread(self)
             self.worker = _GenerationWorker(
-                source, self._decoder, self._service_factory, force_cpu
+                source,
+                self._decoder,
+                self._service_factory
+                if not count
+                else lambda cpu: self._service_factory(cpu, count),
+                force_cpu,
             )
             self.worker.moveToThread(self.worker_thread)
             self.worker_thread.started.connect(self.worker.run)

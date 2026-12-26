@@ -195,6 +195,9 @@ def test_start_uses_selected_configuration_and_locks_in_flight(recorder, qtbot, 
     if kind is MeetingRemoteSourceKind.SYSTEM:
         recorder.system_factory.assert_called_once_with()
         recorder.application_factory.assert_not_called()
+    elif kind is MeetingRemoteSourceKind.MICROPHONE_ONLY:
+        recorder.system_factory.assert_not_called()
+        recorder.application_factory.assert_not_called()
     else:
         recorder.validate.assert_called_once_with(recorder.target)
         recorder.application_factory.assert_called_once_with(process_id=3)

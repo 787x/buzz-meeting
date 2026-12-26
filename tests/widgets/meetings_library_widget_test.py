@@ -450,15 +450,17 @@ def test_refresh_button_reads_once_and_restores_uuid_after_row_moves(qtbot) -> N
 
 def test_filter_options_use_only_existing_source_and_state_values(qtbot) -> None:
     widget = make_widget(qtbot, FakeService())
-    assert [widget.source_filter.itemData(i) for i in range(3)] == [
+    assert [widget.source_filter.itemData(i) for i in range(4)] == [
         None,
         MeetingRemoteSourceKind.SYSTEM,
         MeetingRemoteSourceKind.APPLICATION,
+        MeetingRemoteSourceKind.MICROPHONE_ONLY,
     ]
-    assert [widget.source_filter.itemText(i) for i in range(3)] == [
+    assert [widget.source_filter.itemText(i) for i in range(4)] == [
         _("All"),
         _("System audio"),
         _("Application audio"),
+        _("Microphone only"),
     ]
     assert [
         widget.state_filter.itemData(i) for i in range(widget.state_filter.count())
