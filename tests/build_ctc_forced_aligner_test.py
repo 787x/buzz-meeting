@@ -103,8 +103,14 @@ def test_all_subprocess_boundaries_capture_bytes(monkeypatch, tmp_path):
 
     monkeypatch.setattr(build_ctc_forced_aligner, "PATCHES_DIR", patches_dir)
     monkeypatch.setattr(build_ctc_forced_aligner, "ALIGNER_DIR", tmp_path)
+    monkeypatch.setattr(
+        build_ctc_forced_aligner,
+        "PATCH_TARGETS",
+        {"ctc_forced_aligner": tmp_path},
+    )
     monkeypatch.setattr(build_ctc_forced_aligner.subprocess, "run", fake_run)
 
+    build_ctc_forced_aligner.apply_all_patches()
     build_ctc_forced_aligner.build()
 
     assert len(calls) == 5
@@ -126,7 +132,7 @@ def test_success_preserves_status_and_stream_routing(monkeypatch, capsys):
         stdout=b"OUT_SENTINEL:\xe2\x82\xac\n",
         stderr=b"ERR_SENTINEL:\xff\n",
     )
-    monkeypatch.setattr(build_ctc_forced_aligner, "apply_patches", lambda: None)
+    monkeypatch.setattr(build_ctc_forced_aligner, "apply_all_patches", lambda: None)
     monkeypatch.setattr(
         build_ctc_forced_aligner.subprocess,
         "run",
@@ -155,7 +161,7 @@ def test_nonzero_status_and_diagnostics_survive_rendering(monkeypatch, capsys):
         assert kwargs["check"] is True
         raise failure
 
-    monkeypatch.setattr(build_ctc_forced_aligner, "apply_patches", lambda: None)
+    monkeypatch.setattr(build_ctc_forced_aligner, "apply_all_patches", lambda: None)
     monkeypatch.setattr(build_ctc_forced_aligner.subprocess, "run", fail_build)
     monkeypatch.setattr(
         build_ctc_forced_aligner.sys,
@@ -205,7 +211,7 @@ def test_both_patch_checks_fail_warns_and_continues(monkeypatch, tmp_path, capsy
         lambda *args, **kwargs: next(results),
     )
 
-    build_ctc_forced_aligner.apply_patches()
+    build_ctc_forced_aligner.apply_patches("ctc_forced_aligner", tmp_path)
 
     captured = capsys.readouterr()
     assert "WARNING: could not apply patch" in captured.err
@@ -238,7 +244,7 @@ def test_actual_patch_apply_failure_is_not_swallowed(monkeypatch, tmp_path):
     monkeypatch.setattr(build_ctc_forced_aligner.subprocess, "run", fake_run)
 
     with pytest.raises(subprocess.CalledProcessError) as raised:
-        build_ctc_forced_aligner.apply_patches()
+        build_ctc_forced_aligner.apply_patches("ctc_forced_aligner", tmp_path)
 
     assert raised.value is failure
     assert raised.value.returncode == 17

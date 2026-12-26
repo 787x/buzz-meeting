@@ -259,6 +259,7 @@ def test_docx_writer_public_api_and_import_isolation():
         "DocxRun",
         "DocxWriter",
         "write_plain_docx",
+        "write_speaker_docx",
     ]
 
     module_path = Path(docx_writer.__file__)
@@ -376,3 +377,37 @@ def test_plugin_duplication_guard_rejects_renamed_implementations(
 def test_buzz_spec_collects_docx_writer():
     spec_path = Path(__file__).parents[2] / "Buzz.spec"
     assert '"buzz.transcriber.docx_writer"' in spec_path.read_text(encoding="utf-8")
+
+
+def test_write_speaker_docx_groups_speakers_and_formats_timestamps(tmp_path):
+    from types import SimpleNamespace
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    out_path = tmp_path / "speaker.docx"
+    segments = [
+        SimpleNamespace(start_time=0, end_time=1000, text="Hello\nworld", speaker="Alice"),
+        SimpleNamespace(start_time=1200, end_time=2000, text="How are you?", speaker="Alice"),
+        SimpleNamespace(start_time=2100, end_time=3000, text="Fine.", speaker=""),
+    ]
+
+    docx_writer.write_speaker_docx(
+        str(out_path),
+        "Meeting",
+        segments,
+        include_timestamps=True,
+        unassigned_label="Unknown",
+    )
+
+    with zipfile.ZipFile(out_path) as archive:
+        xml_bytes = archive.read("word/document.xml")
+
+    root = ET.fromstring(xml_bytes)
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    paragraphs = [
+        "".join(p.itertext()) for p in root.findall(".//w:body/w:p", ns)
+    ]
+    assert paragraphs[0] == "Meeting"
+    assert any("● Alice" in p and "00:00:00.000" in p for p in paragraphs)
+    assert any("● Unknown" in p for p in paragraphs)
+    assert root.findall(".//w:br", ns)

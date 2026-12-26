@@ -36,6 +36,7 @@ class WhisperDiarizationRunner:
         self,
         backend: SpeakerDiarizationBackend,
         device: str,
+        num_speakers: int | None = None,
     ) -> None:
         if device not in _ALLOWED_DEVICES:
             raise SpeakerDiarizationConfigError(
@@ -43,6 +44,7 @@ class WhisperDiarizationRunner:
             )
         self._backend = backend
         self._device = device
+        self._num_speakers = num_speakers
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -111,7 +113,15 @@ class WhisperDiarizationRunner:
         try:
             with self._hide_cuda(self._device, torch):
                 diarizer_model = DiarizerClass(self._device)
-                raw_results = diarizer_model.diarize(tensor)
+                if (
+                    self._backend is SpeakerDiarizationBackend.MSDD
+                    and self._num_speakers is not None
+                ):
+                    raw_results = diarizer_model.diarize(
+                        tensor, num_speakers=self._num_speakers
+                    )
+                else:
+                    raw_results = diarizer_model.diarize(tensor)
         except SpeakerDiarizationError:
             raise
         except Exception as exc:
