@@ -255,11 +255,15 @@ def test_migration_from_pr10_preserves_rows(tmp_path: Path) -> None:
 
     # Migrate
     schema = Path("buzz/schema.sql").read_text()
+    expected_migrated_segment = (*segment, "")
     assert dumb_migrate_db(database, schema)
 
     # Verify all original data preserved
     assert database.execute("SELECT * FROM transcription").fetchone() == transcription
-    assert database.execute("SELECT * FROM transcription_segment").fetchone() == segment
+    assert (
+        database.execute("SELECT * FROM transcription_segment").fetchone()
+        == expected_migrated_segment
+    )
 
     meeting_row = database.execute(
         "SELECT * FROM meeting WHERE id = ?", (meeting_id,)
@@ -291,7 +295,10 @@ def test_migration_from_pr10_preserves_rows(tmp_path: Path) -> None:
     # Verify repeatable migration
     assert not dumb_migrate_db(database, schema)
     assert database.execute("SELECT * FROM transcription").fetchone() == transcription
-    assert database.execute("SELECT * FROM transcription_segment").fetchone() == segment
+    assert (
+        database.execute("SELECT * FROM transcription_segment").fetchone()
+        == expected_migrated_segment
+    )
 
     database.close()
 
