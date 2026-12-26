@@ -68,6 +68,8 @@ def qapp_cls():
 
 @pytest.fixture
 def product(db, tmp_path, qtbot, monkeypatch):
+    monkeypatch.setattr("buzz.meeting.live_preview.local_model", lambda size: None)
+    monkeypatch.setattr("buzz.widgets.meeting_capture_widget.recommend_local_model", lambda results: None)
     storage = MeetingStorage(QSqlMeetingRepository(db), root=tmp_path / "meetings")
     repository = QSqlMeetingTranscriptionRepository(db)
     reader = FinalTranscriptionReadService(repository)
