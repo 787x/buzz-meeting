@@ -893,6 +893,11 @@ def test_exit_during_recording_reopen_and_start(product, qtbot, monkeypatch):
     p.window.show()
     p.window.close()
     qtbot.waitUntil(lambda: not p.capture.active and not p.window.isVisible())
+    # Application closes the default connection on exit. Standalone Qt
+    # tests use QApplication, so exercise the same reopen in both suites.
+    p.db.close()
+    assert p.db.open(), p.db.lastError().text()
+    assert p.db.exec("PRAGMA foreign_keys = ON").isActive()
     assert p.storage.load(identity).microphone.sample_count == 3200
     assert not p.adapter.calls
     storage = MeetingStorage(QSqlMeetingRepository(p.db), root=p.root / "meetings")
