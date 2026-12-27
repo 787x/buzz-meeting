@@ -255,6 +255,9 @@ def snapshot(
 
 
 class DetailService:
+    def history(self, meeting_id):
+        return []
+
     def __init__(self, *results):
         self.results = list(results)
         self.calls = []
@@ -445,10 +448,10 @@ def test_same_meeting_refresh_and_reopen_preserve_area_without_starting_work(
     detail.results[0] = snapshot(transcript_value=refreshed)
     widget.refresh()
     assert widget.tabs.currentIndex() == area
-    assert widget.transcript_edit.toPlainText() == "Updated"
+    assert widget.transcript_edit.toPlainText().endswith("Updated")
     widget.open_meeting(MEETING_ID)
     assert widget.tabs.currentIndex() == area
-    assert widget.transcript_edit.toPlainText() == "Updated"
+    assert widget.transcript_edit.toPlainText().endswith("Updated")
     controller.submit.assert_not_called()
     for action in ("submit", "copy_request", "import_response", "retry_save", "export"):
         getattr(notes, action).assert_not_called()
@@ -586,7 +589,7 @@ def test_generation_lifecycle_and_phrase_transcript(qtbot, status) -> None:
     }[status]
     assert widget.transcript_state_label.text() == translate(expected)
     if status in (FinalTranscriptionStatus.COMPLETED, FinalTranscriptionStatus.PARTIAL):
-        assert widget.transcript_edit.toPlainText() == "phrase one\n\nphrase two"
+        assert [line.split("   ")[-1] for line in widget.transcript_edit.toPlainText().splitlines()] == ["phrase one", "phrase two"]
     else:
         assert widget.transcript_edit.toPlainText() == ""
 
@@ -782,7 +785,7 @@ def test_open_a_then_b_failure_clears_old_presentation(qtbot) -> None:
     detail = DetailService(snapshot(), MeetingDetailLoadError("bad"))
     widget = make_widget(qtbot, detail)
     widget.open_meeting(MEETING_ID)
-    assert widget.transcript_edit.toPlainText() == "phrase one\n\nphrase two"
+    assert [line.split("   ")[-1] for line in widget.transcript_edit.toPlainText().splitlines()] == ["phrase one", "phrase two"]
 
     other = uuid.UUID(int=999)
     widget.open_meeting(other)

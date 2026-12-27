@@ -8,8 +8,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from threading import Event
+from pathlib import Path
 
-from PyQt6.QtCore import QEventLoop, QObject, QThread, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QEventLoop, QObject, QThread, QTimer, pyqtSignal, pyqtSlot
 
 from buzz.meeting.final_transcription import FinalTranscriptionService
 
@@ -111,6 +112,7 @@ class MeetingFinalTranscription(QObject):
         self.pending = 0
         self._asr_call = None
         self._closed = False
+        self._cancelled = set()
         self.dispatch.connect(self._dispatch)
         self.transcribe.connect(self._transcribe)
         adapter.track_completed.connect(self._segments)
@@ -124,6 +126,24 @@ class MeetingFinalTranscription(QObject):
 
     def request(self, meeting_id, config):
         self._submit("request", meeting_id, config)
+
+    def reprocess(self, meeting_id, config):
+        self._submit("reprocess", meeting_id, config)
+
+    def cancel(self, meeting):
+        paths = {Path(t.path) for t in (meeting.microphone, meeting.remote) if t}
+        self._cancelled.update(paths)
+        call = self._asr_call
+        if call and Path(call.args[0]) in paths:
+            self._stop_active(call)
+
+    def _stop_active(self, call):
+        if self._closed or self._asr_call is not call:
+            return
+        if not self.adapter.cancel_current():
+            QTimer.singleShot(100, lambda: self._stop_active(call))
+            return
+        self._error("Cancelled. Retry to continue.")
 
     def retry(self, generation_id):
         self._submit("retry", generation_id)
@@ -173,6 +193,9 @@ class MeetingFinalTranscription(QObject):
             call.finish()
             return
         self._asr_call = call
+        if Path(call.args[0]) in self._cancelled:
+            self._error("Cancelled. Retry to continue.")
+            return
         try:
             self.adapter.start(*call.args)
         except Exception as exc:
@@ -207,6 +230,7 @@ class MeetingFinalTranscription(QObject):
     def _finished(self, error):
         self.pending -= 1
         if not self.pending:
+            self._cancelled.clear()
             # No permanently running QThread when the service is idle. The
             # plain service retains its generation/retry state across dispatches.
             self._thread.quit()

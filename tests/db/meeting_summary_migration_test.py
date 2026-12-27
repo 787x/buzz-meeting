@@ -477,6 +477,8 @@ def test_pr17_to_pr18_migration_is_additive_idempotent_and_fk_clean(tmp_path):
 
     # All old rows unchanged
     for table, expected in old_rows.items():
+        if table == "meeting_final_transcription":
+            expected = [(*row, 0) for row in expected]
         assert database.execute(f"SELECT * FROM {table}").fetchall() == expected
 
     # meeting_summary table exists

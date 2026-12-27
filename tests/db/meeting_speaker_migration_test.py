@@ -276,6 +276,8 @@ def test_pr14_to_pr15_migration_is_additive_idempotent_and_fk_clean(tmp_path):
     assert dumb_migrate_db(database, latest_schema)
 
     for table, expected in old_rows.items():
+        if table == "meeting_final_transcription":
+            expected = [(*row, 0) for row in expected]
         assert database.execute(f"SELECT * FROM {table}").fetchall() == expected
     existing_tables = {
         row[0]

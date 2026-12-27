@@ -26,7 +26,6 @@ from buzz.db.meeting_summary_repository import QSqlMeetingSummaryRepository
 from buzz.db.meeting_transcription_repository import QSqlMeetingTranscriptionRepository
 from buzz.db.service.transcription_service import TranscriptionService
 from buzz.meeting.final_transcription import (
-    FinalTranscriptionConfig,
     FinalTranscriptionReadService,
     FinalTranscriptionStatus,
     TrackTranscriptionInputSegment,
@@ -69,6 +68,8 @@ def qapp_cls():
 
 @pytest.fixture
 def product(db, tmp_path, qtbot, monkeypatch):
+    monkeypatch.setattr("buzz.meeting.live_preview.local_model", lambda size: None)
+    monkeypatch.setattr("buzz.widgets.meeting_capture_widget.recommend_local_model", lambda results: None)
     storage = MeetingStorage(QSqlMeetingRepository(db), root=tmp_path / "meetings")
     repository = QSqlMeetingTranscriptionRepository(db)
     reader = FinalTranscriptionReadService(repository)
@@ -174,12 +175,7 @@ def reviewable_final(product, qtbot):
     """Prepare v2 through the existing final-transcription pipeline and adapter."""
     p = product
     identity, stored = record(p, qtbot)
-    transcribe(p, qtbot)
-    p.final.request(
-        identity,
-        FinalTranscriptionConfig(profile_version=2, whisper_model_size="SMALL"),
-    )
-    for index in (3, 4):
+    for index in (1, 2):
         qtbot.waitUntil(lambda: len(p.adapter.calls) == index)
         path = Path(p.adapter.calls[-1][0])
         assert path in (stored.microphone.path, stored.remote.path)
@@ -271,9 +267,10 @@ def test_product_workspace_transcript_speakers_manual_notes_and_minutes(
         translate(name) for name in ("Transcript", "Speakers", "AI Notes", "Info")
     ]
     assert widget.tabs.currentIndex() == 0
-    assert widget.transcript_edit.toPlainText() == "\n\n".join(
-        segment.text for segment in source.transcript.segments
-    )
+    assert [
+        line.split("   ")[-1]
+        for line in widget.transcript_edit.toPlainText().splitlines()
+    ] == [segment.text for segment in source.transcript.segments]
     words = p.reader.load_words(source.final_generation.generation_id)
     audio = {t.path: t.path.read_bytes() for t in (stored.microphone, stored.remote)}
     for area in (1, 2, 3, 0, 1):
@@ -292,12 +289,17 @@ def test_product_workspace_transcript_speakers_manual_notes_and_minutes(
     assert widget.tabs.currentIndex() == 1
     widget.name_edit.setText("Meeting participant")
     widget.save_name_button.click()
-    # Notes use names from explicit word assignments in the existing workflow.
-    for row, word in enumerate(widget._snapshot.speaker_review.words):
-        if word.word.source_role is stored.microphone.role:
-            widget.word_table.selectRow(row)
-            widget.assign_speaker_combo.setCurrentIndex(0)
-            widget.assign_button.click()
+    widget.tabs.setCurrentIndex(0)
+    widget.transcript_edit.selectAll()
+    widget.line_speaker.setCurrentIndex(1)
+    widget.assign_lines.click()
+    assert widget.transcript_edit.toPlainText().count("Meeting participant") == 2
+    assert all(item.overridden for item in p.detail.load(identity).speaker_review.words)
+    assert all(
+        entry.speaker_name == "Meeting participant"
+        for entry in p.notes.prepare(identity).request.transcript
+    )
+    widget.tabs.setCurrentIndex(1)
     widget.complete_button.click()
     persisted_review = p.detail.load(identity).speaker_review
     assert persisted_review.speakers[0].display_name == "Meeting participant"
@@ -487,7 +489,7 @@ def test_product_open_second_meeting_during_speaker_generation(product, qtbot):
     p.window.meeting_detail_widget.generate_review_button.click()
     qtbot.waitUntil(p.speaker_runner.entered.is_set)
     second, _ = record(p, qtbot)
-    transcribe(p, qtbot, start=4)
+    transcribe(p, qtbot, start=2)
     assert second != first
     assert p.window.meeting_detail_widget._current_meeting_id == second
     p.speaker_runner.release.set()
@@ -549,8 +551,19 @@ def transcribe(product, qtbot, *, fail=False, start=0):
         if fail:
             p.adapter.track_error.emit("controlled model failure")
         else:
-            p.adapter.track_completed.emit(
-                [TrackTranscriptionInputSegment(0, 100, f"Plan from {path.stem}.")]
+            p.adapter.track_rich_completed.emit(
+                TrackTranscriptionResult(
+                    segments=(
+                        TrackTranscriptionInputSegment(
+                            0, 100, f"Plan from {path.stem}."
+                        ),
+                    ),
+                    words=(
+                        TrackTranscriptionInputWord(
+                            0, 0, 100, f"Plan from {path.stem}."
+                        ),
+                    ),
+                )
             )
     qtbot.waitUntil(lambda: not p.final.pending)
 
@@ -652,8 +665,11 @@ def test_product_remote_degradation_preserves_microphone(product, qtbot):
         )
         if len(product.adapter.calls) > handled:
             handled += 1
-            product.adapter.track_completed.emit(
-                [TrackTranscriptionInputSegment(0, 100, "usable")]
+            product.adapter.track_rich_completed.emit(
+                TrackTranscriptionResult(
+                    segments=(TrackTranscriptionInputSegment(0, 100, "usable"),),
+                    words=(TrackTranscriptionInputWord(0, 0, 100, "usable"),),
+                )
             )
     assert product.storage.load(identity) == stored
 
@@ -662,13 +678,13 @@ def test_product_final_failure_explicit_retry_same_generation(product, qtbot):
     p = product
     identity, stored = record(p, qtbot)
     transcribe(p, qtbot, fail=True)
-    failed = p.reader.load_generation_for_meeting(identity, 1)
+    failed = p.reader.load_generation_for_meeting(identity, 2)
     assert failed.status is FinalTranscriptionStatus.FAILED
     assert p.storage.load(identity) == stored
     with pytest.raises(NotesError):
         p.notes.prepare(identity)
     assert len(p.adapter.calls) == 2
-    p.final.retry(failed.generation_id)
+    p.window.meeting_detail_widget.retry_transcription_button.click()
     transcribe(p, qtbot, start=2)
     source = authoritative(p, identity)
     assert (
@@ -709,15 +725,13 @@ def test_product_stale_history_requires_acknowledgement(product, qtbot, monkeypa
     transcribe(p, qtbot)
     artifact = manual(p, identity, "Original notes")
     assert p.notes.freshness(artifact) is MeetingSummaryFreshness.FRESH
-    # A newer authoritative profile is persisted by the real scheduler. While
-    # its ASR is outstanding, the old summary must already cease to be fresh.
-    p.final.request(
-        identity,
-        FinalTranscriptionConfig(profile_version=2, whisper_model_size="SMALL"),
+    detail = p.window.meeting_detail_widget
+    monkeypatch.setattr(
+        "PyQt6.QtWidgets.QInputDialog.getMultiLineText",
+        lambda *args: ("Corrected line", True),
     )
-    qtbot.waitUntil(
-        lambda: p.reader.load_generation_for_meeting(identity, 2) is not None
-    )
+    detail.correct_button.click()
+    assert p.notes.prepare(identity).request.transcript[0].text == "Corrected line"
     assert (
         p.notes.freshness(artifact) is not MeetingSummaryFreshness.FRESH
     ), "stale shown fresh"
@@ -738,7 +752,6 @@ def test_product_stale_history_requires_acknowledgement(product, qtbot, monkeypa
     assert not destination.exists()
     p.notes.export(identity, artifact.summary_id, destination, acknowledged=True)
     assert "Original notes" in destination.read_text(encoding="utf-8")
-    transcribe(p, qtbot, fail=True, start=2)
 
 
 def test_product_close_waits_for_sql_persistence_and_provider_release(
@@ -787,3 +800,129 @@ def test_product_close_waits_for_sql_persistence_and_provider_release(
     assert not p.db.isOpen()
     assert p.db.open()  # Permit normal fixture verification/teardown.
     monkeypatch.setattr(qapp, "close_database", lambda: None)
+
+
+def test_microphone_only_live_and_final(product, qtbot, monkeypatch):
+    p = product
+    widget = p.window.meeting_capture_widget
+    widget.remote.setCurrentIndex(widget.remote.findText("Microphone only"))
+    fake = Mock()
+    fake.transcribe.return_value = ([SimpleNamespace(text="Local caption")], None)
+    monkeypatch.setattr("buzz.meeting.live_preview.local_model", lambda size: fake)
+    widget.start_button.click()
+    qtbot.waitUntil(lambda: p.capture.status == "Recording")
+    identity = p.capture.workflow.session_id
+    p.mic.deliver(np.full(16000, 0.1, dtype=np.float32))
+    p.mic.deliver(np.zeros(32000, dtype=np.float32))
+    qtbot.waitUntil(lambda: "Local caption" in widget.captions.toPlainText())
+    widget.stop_button.click()
+    qtbot.waitUntil(lambda: not p.capture.active)
+    stored = p.storage.load(identity)
+    assert stored.microphone.sample_count == 48000
+    assert not stored.remote.sample_count
+    qtbot.waitUntil(lambda: len(p.adapter.calls) == 1)
+    p.adapter.track_rich_completed.emit(
+        TrackTranscriptionResult(
+            segments=(TrackTranscriptionInputSegment(0, 100, "Hello"),),
+            words=(TrackTranscriptionInputWord(0, 0, 100, "Hello"),),
+        )
+    )
+    qtbot.waitUntil(lambda: not p.final.pending)
+    assert authoritative(p, identity).final_generation.profile_version == 2
+    assert p.window.meeting_detail_widget.generate_review_button.isEnabled()
+
+
+def test_reprocess_keeps_corrected_history_and_export(product, qtbot, monkeypatch):
+    p = product
+    identity, stored, source = reviewable_final(p, qtbot)
+    detail = p.window.meeting_detail_widget
+    monkeypatch.setattr(
+        "PyQt6.QtWidgets.QInputDialog.getMultiLineText",
+        lambda *args: ("Old correction", True),
+    )
+    detail.correct_button.click()
+    monkeypatch.setattr(
+        "PyQt6.QtWidgets.QInputDialog.getItem", lambda *args: ("BASE", True)
+    )
+    detail.reprocess_button.click()
+    transcribe(p, qtbot, start=2)
+    assert (
+        authoritative(p, identity).final_generation.generation_id
+        != source.final_generation.generation_id
+    )
+    assert detail.versions.count() == 2
+    detail.versions.setCurrentIndex(1)
+    detail.versions.activated.emit(1)
+    assert "Old correction" in detail.transcript_edit.toPlainText()
+    destination = p.root / "old-record.txt"
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", lambda *args: (str(destination), "")
+    )
+    detail.export_button.click()
+    assert "Old correction" in destination.read_text(encoding="utf8")
+    assert p.storage.load(identity) == stored
+
+
+def test_cancel_then_retry_and_live_failure(product, qtbot, monkeypatch):
+    p = product
+    monkeypatch.setattr(
+        "buzz.meeting.live_preview.local_model", Mock(side_effect=MemoryError)
+    )
+    monkeypatch.setattr(p.adapter, "cancel_current", lambda: True, raising=False)
+    identity, stored = record(p, qtbot)
+    qtbot.waitUntil(lambda: len(p.adapter.calls) == 1)
+    detail = p.window.meeting_detail_widget
+    detail.cancel_button.click()
+    qtbot.waitUntil(lambda: not p.final.pending)
+    assert len(p.adapter.calls) == 1
+    assert p.storage.load(identity) == stored
+    detail.retry_transcription_button.click()
+    transcribe(p, qtbot, start=1)
+    assert authoritative(p, identity).transcript.segments
+
+
+def test_exit_during_recording_reopen_and_start(product, qtbot, monkeypatch):
+    p = product
+    widget = p.window.meeting_capture_widget
+    widget.start_button.click()
+    qtbot.waitUntil(lambda: p.capture.status == "Recording")
+    identity = p.capture.workflow.session_id
+    for source in (p.mic, p.remote):
+        source.deliver(np.full(3200, 0.1, dtype=np.float32))
+    monkeypatch.setattr(widget, "confirm_end", lambda: True)
+    p.window.show()
+    p.window.close()
+    qtbot.waitUntil(lambda: not p.capture.active and not p.window.isVisible())
+    # Application closes the default connection on exit. Standalone Qt
+    # tests use QApplication, so exercise the same reopen in both suites.
+    p.db.close()
+    assert p.db.open(), p.db.lastError().text()
+    assert p.db.exec("PRAGMA foreign_keys = ON").isActive()
+    assert p.storage.load(identity).microphone.sample_count == 3200
+    assert not p.adapter.calls
+    storage = MeetingStorage(QSqlMeetingRepository(p.db), root=p.root / "meetings")
+    repository = QSqlMeetingTranscriptionRepository(p.db)
+    reader = FinalTranscriptionReadService(repository)
+    reviews = MeetingSpeakerReviewService(QSqlMeetingSpeakerRepository(p.db), reader)
+    adapter = Adapter()
+    final = MeetingFinalTranscription(storage, repository, adapter)
+    window = MainWindow(
+        Mock(spec=TranscriptionService),
+        MeetingLibraryService(QSqlMeetingLibraryRepository(p.db)),
+        MeetingDetailService(storage, reader, reviews),
+        reviews,
+        Mock(),
+        meeting_controller=MeetingModeController(MeetingWorkflow(storage)),
+        meeting_final=final,
+    )
+    qtbot.addWidget(window)
+    window.menu_bar.meetings_action_triggered.emit()
+    library = window.meetings_library_widget
+    library.table_view.selectRow(0)
+    library.open_meeting_button.click()
+    detail = window.meeting_detail_widget
+    assert detail.retry_transcription_button.isEnabled()
+    detail.retry_transcription_button.click()
+    transcribe(SimpleNamespace(adapter=adapter, final=final), qtbot)
+    assert authoritative(p, identity).transcript.segments
+    window.close()

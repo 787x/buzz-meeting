@@ -348,6 +348,9 @@ class MeetingSpeakerRepository(Protocol):
     ) -> None:
         ...
 
+    def assign_segments(self, review_id, selections, speaker_id, mutation) -> None:
+        ...
+
     def set_word_override(
         self,
         review_id: str,
@@ -637,6 +640,19 @@ class MeetingSpeakerReviewService:
             self._edit_mutation(review),
         )
         return self._require_reloaded(review.id)
+
+    def assign_segments(self, review_id, segments, speaker_id):
+        review = self._require_review(review_id)
+        if speaker_id is not None:
+            _find_speaker(review, speaker_id)
+        selections = {}
+        for segment in segments:
+            selections.setdefault(segment.source_role.name, []).append(segment.source_track_ordinal)
+        if selections:
+            self._repository.assign_segments(
+                str(review.id), selections, str(speaker_id) if speaker_id else None,
+                self._edit_mutation(review),
+            )
 
     def assign_word(
         self,

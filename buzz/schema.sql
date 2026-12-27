@@ -112,7 +112,8 @@ CREATE TABLE meeting_final_transcription (
     time_created TEXT NOT NULL,
     time_started TEXT,
     time_completed TEXT,
-    UNIQUE (meeting_id, profile_version),
+    revision INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (meeting_id, profile_version, revision),
     FOREIGN KEY (meeting_id)
         REFERENCES meeting(id)
         ON DELETE CASCADE

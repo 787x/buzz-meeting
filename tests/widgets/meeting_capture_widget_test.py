@@ -30,7 +30,13 @@ def qapp_cls():
 
 
 @pytest.fixture
-def recorder(db, tmp_path, qtbot, monkeypatch):
+def recorder(db, tmp_path, qtbot, monkeypatch, request):
+    installed = getattr(request, "param", ())
+    monkeypatch.setattr(
+        "buzz.model_loader.TranscriptionModel.get_local_model_path",
+        lambda model: "local" if model.whisper_model_size.name in installed else None,
+    )
+    monkeypatch.setattr("buzz.meeting.live_preview.local_model", lambda size: None)
     monkeypatch.setattr(
         "buzz.widgets.audio_devices_combo_box.AudioDevicesComboBox.get_audio_devices",
         lambda _: [(7, "Test microphone"), (8, "Second microphone")],
@@ -105,6 +111,19 @@ def assert_locked(widget):
         widget.start_button,
     ):
         assert not control.isEnabled()
+
+
+@pytest.mark.parametrize(
+    "recorder, expected",
+    [(("TINY",), "TINY"), (("MEDIUM", "SMALL", "TINY"), "SMALL")],
+    indirect=["recorder"],
+)
+def test_recommends_installed_model(recorder, expected, qtbot):
+    qtbot.waitUntil(lambda: recorder.widget.model_size.currentText() == expected)
+    start(recorder, qtbot)
+    recorder.widget.stop_button.click()
+    qtbot.waitUntil(lambda: not recorder.controller.active)
+    assert recorder.widget.config.whisper_model_size == expected
 
 
 def test_initial_setup_and_system_application_visibility(recorder):
@@ -194,6 +213,9 @@ def test_start_uses_selected_configuration_and_locks_in_flight(recorder, qtbot, 
     assert not recorder.mic.stop_entered.is_set()
     if kind is MeetingRemoteSourceKind.SYSTEM:
         recorder.system_factory.assert_called_once_with()
+        recorder.application_factory.assert_not_called()
+    elif kind is MeetingRemoteSourceKind.MICROPHONE_ONLY:
+        recorder.system_factory.assert_not_called()
         recorder.application_factory.assert_not_called()
     else:
         recorder.validate.assert_called_once_with(recorder.target)
