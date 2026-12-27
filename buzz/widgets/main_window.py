@@ -260,7 +260,9 @@ class MainWindow(QMainWindow):
         # Initialize and run update checker
         self._init_update_checker()
 
-        #Offer CUDA installation on Windows if not done before
+        self._cuda_prompt_timer = QTimer(self)
+        self._cuda_prompt_timer.setSingleShot(True)
+        self._cuda_prompt_timer.timeout.connect(self._show_cuda_prompt)
         self._maybe_show_cuda_prompt()
 
         self.system_tray = SystemTray(self, self.settings)
@@ -881,6 +883,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(50, self._retry_meeting_close)
             return
         self._quitting = True
+        self._cuda_prompt_timer.stop()
         self.system_tray.shutdown()
         self.save_geometry()
         self.settings.settings.sync()
@@ -1000,22 +1003,20 @@ class MainWindow(QMainWindow):
             return
         self.settings.set_value(Settings.Key.CUDA_PROMPT_SHOWN, True)
 
-        from PyQt6.QtCore import QTimer
+        self._cuda_prompt_timer.start(500)
+
+    @pyqtSlot()
+    def _show_cuda_prompt(self):
+        # A closure capturing the window can be cleared by Python GC before
+        # Qt processes DeferredDelete. Use the window as the slot receiver.
+        if self._quitting:
+            return
         from buzz.widgets.cuda_installer_widget import CudaInstallerDialog
 
-        def _show():
-            dialog = CudaInstallerDialog(self)
-            dialog.show()
-            dialog.raise_()
-            dialog.activateWindow()
-
-        # Owned by the window, so the timer is destroyed with it. A bare
-        # QTimer.singleShot would still fire after the window was deleted,
-        # e.g. when it closes within 500 ms.
-        timer = QTimer(self)
-        timer.setSingleShot(True)
-        timer.timeout.connect(_show)
-        timer.start(500)
+        dialog = CudaInstallerDialog(self)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def on_update_action_triggered(self):
         """Called when user clicks the update action in toolbar."""

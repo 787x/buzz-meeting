@@ -467,6 +467,17 @@ class TestMainWindow:
 
         dialog.assert_called_once_with(window)
 
+    def test_cuda_prompt_cancelled_on_close_before_deletion(
+        self, qtbot: QtBot, transcription_service
+    ):
+        window = MainWindow(transcription_service, fake_meeting_library_service)
+        qtbot.addWidget(window)
+        with patch("buzz.widgets.cuda_installer_widget.CudaInstallerDialog") as dialog:
+            self._schedule_cuda_prompt(window)
+            assert window.close()
+            qtbot.wait(800)
+            dialog.assert_not_called()
+
     def test_cuda_prompt_does_not_fire_after_window_is_deleted(
         self, qtbot: QtBot, transcription_service
     ):
