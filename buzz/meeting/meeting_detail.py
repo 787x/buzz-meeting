@@ -6,6 +6,7 @@ import uuid
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Protocol
+from pathlib import Path
 
 from buzz.meeting.final_transcription import (
     FinalTranscriptionDecodeError,
@@ -99,6 +100,9 @@ class MeetingDetailSnapshot:
 
 
 class MeetingLoader(Protocol):
+    def delete_finished(self, session_id: uuid.UUID) -> Path:
+        ...
+
     def load(self, session_id: uuid.UUID) -> StoredMeeting | None:
         ...
 
@@ -115,6 +119,9 @@ class MeetingDetailService:
         self._meeting_storage = meeting_storage
         self._reader = final_transcription_reader
         self._speaker_reviews = speaker_review_service
+
+    def delete_finished(self, session_id):
+        return self._meeting_storage.delete_finished(session_id)
 
     def history(self, session_id):
         return self._reader.history(session_id)

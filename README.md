@@ -4,7 +4,7 @@
 > 目标是把系统声音 / 应用声音捕获、实时转写、可靠会议录音、会后高质量转写、说话人整理、AI 会议纪要和文档导出整合到同一个桌面应用中。
 
 > [!IMPORTANT]
-> **当前版本是 Preview。**
+> **当前开发版本为 Buzz Meeting 1.4.7 Preview，尚未通过稳定版验收。**
 >
 > Live Recording 提供单源实时转写。New Meeting 是独立会议入口，已接入录音保存、会后处理和纪要操作。真实设备、模型与安装包的完整流程仍需验证。
 
@@ -40,7 +40,7 @@ AI Notes
 导出 DOCX / Markdown / TXT 会议纪要
 ```
 
-当前代码已经完成了这条链路中的大量底层能力，但 GUI 仍在继续整合。
+上述操作已有桌面入口。发布验收进度见[Windows 验证记录](docs/meeting/VERIFICATION.md)。
 
 ---
 
@@ -50,7 +50,7 @@ AI Notes
 
 ## Windows Preview 安装
 
-从本项目 Releases 选择已发布版本。旧版 1.4.5 如附带分卷，需要将同一版本的 EXE 和全部 BIN 放在同一目录。新版使用 CPU 版 Torch，CUDA 可选。
+从本项目 Releases 选择已发布版本，或使用可信的本地构建。1.4.7 的安装入口为 `Buzz-1.4.7-windows.exe`，按向导安装后从开始菜单打开 Buzz，无需 Python 或 Git。旧版 1.4.5 如附带分卷，需要将同一版本的 EXE 和全部 BIN 放在同一目录。新版使用 CPU 版 Torch，CUDA 可选。
 
 ### Windows SmartScreen
 
@@ -131,9 +131,21 @@ durable Meeting
 
 ## 会议记录与整理
 
-- 通过 New Meeting 选择远端音源和模型，使用 Start Meeting 开始，End & Save 结束。会议模式保留麦克风和远端音轨。结束后用 Open Meeting 或 Meetings 查看详情。
-- Meeting Detail 展示音轨和最终转写状态。会后转写可产生词级时间戳。说话人生成是显式操作，审核支持命名、合并、逐词指派和预听。普通文件的说话人编辑与会议审核分别保存。
-- AI Notes 提供 Copy AI Request 和 Import AI Response。使用外部 AI 前请核对要分享的内容。也可配置 OpenAI 兼容服务后主动生成。Export Minutes 可将选中的已保存版本导出为 Markdown、TXT 或 DOCX。
+1. 先在 Preferences → Models 下载 Faster Whisper 模型。可选 Tiny 做实时预览，再选较大的本地模型做会后转写。缺少模型时仍可保存音频，安装对应模型后回到详情重试。
+2. 用 New Meeting 填写名称，选麦克风和远端来源，线下选 Microphone only。Start Meeting 后查看音量、计时和初步字幕，End & Save 后查看最终转写进度。实时字幕可能遗漏内容。
+3. 在 Meetings 按标题、日期搜索，按来源和状态筛选。打开会议后在 Speakers 生成说话人、预听和命名。Transcript 可以回放、改字、选中多行调整归属。Original text 可查看和导出所选转写版本的原文，Export TXT 导出带时间和说话人的当前记录。
+4. 在 AI Notes 生成纪要。即使正在浏览历史转写，生成也使用最新完成的有效记录、已保存修订、会议名和开始时间。自动归属带推断标记。多人同段只在词与文本仍能对应时提供局部归属。没有可用姓名时保留未知。
+5. 选择历史纪要，使用 Verify in transcript 核对有时间依据的条目。应用校验时间边界，事实、责任人和结论仍需人工核实。Edit as New Version 可修改当前来源的纪要，日期用 YYYY-MM-DD 或留空。修改条目会移除其旧引用。生成和编辑都保存新版本。STALE 表示来源已变化，INDETERMINATE 表示需要重新核对。Export Minutes 导出选中版本的 DOCX、Markdown 或 TXT。
+
+### 两种纪要生成方式
+
+- Manual AI 无需密钥。Copy AI Request 后核对字符数和拟分享内容，自行粘贴到可信助手。把含 BUZZ- 校验行及 JSON 的完整回复粘贴至同一会议的 Import AI Response。重启后可对未改变的记录和相同指示重新复制以恢复校验。外部模型容量不足时换用更大上下文或 API 自动分段。
+- API Configuration 填写兼容 Chat Completions 的 Base URL、模型、超时和密钥。密钥按端点保存在系统凭据存储中。使用可信 HTTPS 地址，本机服务可不填密钥。Generate with API 才会提交文本、必要元数据、指示和分段纪要，不发送录音。Cancel API 可停止后续处理，已发出的请求可能仍会计费。
+- API input limit 按 UTF-8 字节估算提示和输入，默认 24 KB，不能精确折算成模型 token。请为输出留空间。短记录一次处理，超限则按时序提取、逐级汇总。上下文报错时调小预算，无法继续压缩时改用更大模型和预算或要求更简短的纪要。分段失败不会保存成完整纪要，重新生成会从头处理。写入失败可 Retry Save。
+
+### 保存与备份
+
+在 Info 改名或打开录音目录复制音轨。Meetings → Backup folder 打开资料位置。完全退出 Buzz 后一起复制 Buzz.sqlite、meetings 及单独导出的文件。数据库包含其他 Buzz 历史，备份请妥善保管。恢复前保留现有资料副本，使用兼容版本并保持目录结构。Delete meeting 确认后永久删除数据库中的会议、转写、说话人和纪要，整个会议文件夹移至回收站。回收站不可用时会提示保留位置。卸载时如要保留资料，请拒绝清除数据。
 
 # 架构
 
@@ -238,7 +250,7 @@ AI 生成的内容属于派生层。重新生成摘要或会议纪要不应修�
 
 1. 同步上游并统一工程基线（#54、#55）。
 2. 完善会议录制、会后转写、说话人整理和异常恢复的完整流程。
-3. 完善 AI 纪要、历史会议管理、导出和正式版交付。
+3. 纪要编辑、导出和会议管理已经接入。发布前仍需完成真实设备、服务与安装升级验收。
 
 # 从源码运行
 
@@ -300,7 +312,7 @@ cp -r ./dll_backup ./buzz/
 uv run --locked make bundle_windows
 ```
 
-预期安装程序为 dist/Buzz-1.4.6-windows.exe。建议在干净的独立工作树构建。
+预期安装程序为 dist/Buzz-1.4.7-windows.exe。建议在干净的独立工作树构建。
 
 ## CTC packaging 状态
 
@@ -364,12 +376,6 @@ Buzz Meeting 是基于 [Buzz](https://github.com/chidiwilliams/buzz) 继续开�
 
 ---
 
-# 项目当前目标
+# 发布状态
 
-最终希望做到的不是“给 Buzz 多加几个按钮”，而是：
-
-> **打开软件，开始会议，结束会议，然后得到可以整理、搜索、复查和导出的完整会议记录。**
-
-当前 Preview 已经证明 Windows 系统 / 应用音频捕获、核心 Meeting domain 和大量后端能力可以工作。
-
-下一步的核心任务是把这些已经存在的组件真正连接成完整、简单、可日常使用的 Meeting Assistant。
+当前仅供 Preview 验证。正式发布前请逐项完成[发布清单](docs/meeting/RELEASE_CHECKLIST.md)。

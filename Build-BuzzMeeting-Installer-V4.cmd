@@ -10,7 +10,7 @@ powershell.exe -NoProfile -NonInteractive -Command "$value = [Environment]::GetE
 if errorlevel 1 goto :usage
 set "EXPECTED_SHA=%BUZZ_VALIDATED_SHA%"
 for %%I in ("%REPO%") do set "REPO=%%~fI"
-set "EXPECTED_INSTALLER=dist\Buzz-1.4.6-windows.exe"
+set "EXPECTED_INSTALLER=dist\Buzz-1.4.7-windows.exe"
 set "GIT_BASH=C:\Program Files\Git\bin\bash.exe"
 set "CTC_RUFF_CACHE=ctc_forced_aligner\.ruff_cache"
 

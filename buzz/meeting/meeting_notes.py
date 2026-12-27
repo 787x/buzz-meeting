@@ -35,7 +35,7 @@ from buzz.meeting.portable_ai_response import import_structured_ai_meeting_respo
 from buzz.meeting.portable_ai_response_repair import (
     import_repaired_structured_ai_meeting_response,
 )
-from buzz.meeting.record_edits import current_lines, read_edits
+from buzz.meeting.record_edits import current_lines, read_edits, meeting_title
 from buzz.meeting.meeting_minutes_export import (
     MeetingMinutesMetadata,
     write_meeting_minutes_markdown,
@@ -89,6 +89,26 @@ class NotesCandidate:
     artifact: MeetingSummaryArtifact
 
 
+def _speaker_spans(words, names, text):
+    # Do not attach pre-correction words to text the user may have replaced.
+    spans = []
+    cursor = 0
+    for item in words:
+        token = item.word.text.strip()
+        start = text.find(token, cursor)
+        if not token or start < 0 or text[cursor:start].strip():
+            return ()
+        cursor = start + len(token)
+        name = names.get(item.effective_speaker_id)
+        attribution = (name, bool(name and not item.overridden))
+        if spans and spans[-1][2:] == attribution:
+            start = spans.pop()[0]
+        spans.append((start, cursor, *attribution))
+    if text[cursor:].strip() or not any(span[2] for span in spans):
+        return ()
+    return tuple(spans)
+
+
 def assemble(snapshot: MeetingDetailSnapshot) -> NotesContext:
     generation, transcript = snapshot.final_generation, snapshot.transcript
     if (
@@ -116,21 +136,48 @@ def assemble(snapshot: MeetingDetailSnapshot) -> NotesContext:
         edits = read_edits(snapshot)
     except (ValueError, OSError) as exc:
         raise NotesError("Cannot read meeting corrections.") from exc
+    words = {}
+    names = {}
+    if review:
+        names = {
+            s.id: s.display_name
+            for s in review.speakers
+            if s.display_name and s.display_name.strip()
+        }
+        for item in review.words:
+            key = (item.word.source_role, item.word.source_segment_ordinal)
+            words.setdefault(key, []).append(item)
     entries = []
     for segment, (text, speaker, confirmed) in zip(
         transcript.segments, current_lines(snapshot, edits)
     ):
-        name = speaker.display_name if speaker and confirmed and review else None
+        name = speaker.display_name if speaker and review else None
         entries.append(
             MeetingSummaryTranscriptEntry(
                 text,
                 segment.start_ns,
                 segment.end_ns,
                 name if name is not None and name.strip() else None,
+                inferred=bool(name and name.strip() and not confirmed),
+                speaker_spans=()
+                if speaker
+                else _speaker_spans(
+                    words.get((segment.source_role, segment.source_track_ordinal), ()),
+                    names,
+                    text,
+                ),
             )
         )
     request = MeetingSummaryRequest(
-        MEETING_SUMMARY_SCHEMA_VERSION, MEETING_SUMMARY_PROMPT_VERSION, tuple(entries)
+        MEETING_SUMMARY_SCHEMA_VERSION,
+        MEETING_SUMMARY_PROMPT_VERSION,
+        tuple(entries),
+        meeting_title=meeting_title(snapshot.meeting.microphone.path.parent)
+        if snapshot.meeting.microphone
+        else "",
+        meeting_at=(
+            snapshot.meeting.started_at or snapshot.meeting.created_at
+        ).isoformat(),
     )
     return NotesContext(
         generation.meeting_id,
@@ -171,6 +218,7 @@ class MeetingNotesService:
             return MeetingSummaryFreshness.STALE
         try:
             from datetime import datetime
+
             updated = read_edits(snapshot).get("updated")
             if updated and datetime.fromisoformat(updated) > artifact.created_at:
                 return MeetingSummaryFreshness.STALE
@@ -266,6 +314,7 @@ class MeetingNotesService:
         metadata = MeetingMinutesMetadata(
             meeting_at=meeting.started_at or meeting.created_at,
             duration_ns=meeting.duration_ns,
+            include_citations=True,
         )
         writers = {
             ".md": write_meeting_minutes_markdown,

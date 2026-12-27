@@ -5,7 +5,7 @@ This module must be imported BEFORE any torch or CUDA-dependent libraries are im
 It handles locating and loading CUDA libraries (cuDNN, cuBLAS, etc.) from the nvidia
 pip packages.
 
-On Windows: Uses os.add_dll_directory() to add library paths
+On Windows: Register DLL paths and expose CUDA runtime directories to native loaders.
 On Linux: Re-execs the process with LD_LIBRARY_PATH set when a CUDA venv is present,
           then preloads libraries with RTLD_GLOBAL for any remaining gaps.
 On macOS: No action needed (CUDA not supported)
@@ -155,6 +155,16 @@ def _setup_windows_dll_directories():
     for lib_dir in lib_dirs:
         try:
             os.add_dll_directory(str(lib_dir))
+            # CTranslate2/cuDNN also loads component DLLs with LoadLibrary,
+            # which can ignore AddDllDirectory. Limit PATH changes to this
+            # process and its workers, and only include CUDA runtime folders.
+            if lib_dir.is_absolute() and any(
+                (lib_dir / dll).is_file()
+                for dll in ("cudnn_ops64_9.dll", "cublas64_12.dll", "cudart64_12.dll")
+            ):
+                path = os.environ.get("PATH", "")
+                if str(lib_dir) not in path.split(os.pathsep):
+                    os.environ["PATH"] = os.pathsep.join(filter(None, (str(lib_dir), path)))
             logger.info("CUDA setup: added DLL directory: %s", lib_dir)
         except (OSError, AttributeError) as e:
             logger.warning("CUDA setup: failed to add DLL directory %s: %s", lib_dir, e)

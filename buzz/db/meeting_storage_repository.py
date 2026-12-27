@@ -31,6 +31,18 @@ class QSqlMeetingRepository:
     def __init__(self, database: QSqlDatabase) -> None:
         self._database = database
 
+    def delete_finished(self, session_id):
+        check = self._execute("PRAGMA foreign_keys", ())
+        if not check.next() or check.value(0) != 1:
+            raise RuntimeError("Meeting deletion requires foreign keys")
+        check.finish()
+        deleted = self._execute(
+            "DELETE FROM meeting WHERE id = ? AND session_state IN ('COMPLETED', 'FAILED')",
+            (str(session_id),),
+        )
+        if deleted.numRowsAffected() != 1:
+            raise RuntimeError("Meeting missing or still active")
+
     def atomic_replace(
         self,
         bundle: MeetingPersistenceBundle,

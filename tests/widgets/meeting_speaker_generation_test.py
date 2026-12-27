@@ -214,13 +214,13 @@ def test_explicit_generation_off_gui_responsive_single_request_and_canonical_rel
         case.reviews.create_review.call_args.args[0]
         == case.source.generation.generation_id
     )
-    assert case.paths == [
-        case.base.meeting.microphone.path,
-        case.base.meeting.remote.path,
-    ]
+    # Remote completed but has no words. NeMo cannot analyze silent audio.
+    assert case.paths == [case.base.meeting.microphone.path]
     reloaded = MeetingSpeakerReviewService(
         case.repo, case.source
     ).load_review_for_generation(case.source.generation.generation_id)
+    remote = next(t for t in reloaded.tracks if t.source_role is MeetingTrackRole.REMOTE)
+    assert remote.analysis_state is SpeakerReviewAnalysisState.NOT_PROVIDED
     assert reloaded.words[0].word == case.source.words[0]
     assert reloaded.words[0].machine_status is SpeakerAttributionStatus.ASSIGNED
     assert case.widget._snapshot.speaker_review == reloaded

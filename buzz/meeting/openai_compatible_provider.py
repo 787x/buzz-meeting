@@ -96,6 +96,9 @@ class OpenAICompatibleProvider:
         """Whether a prior transport child still requires bounded cleanup."""
         return self._transport.cleanup_required
 
+    def set_cancel_event(self, event):
+        self._transport.cancel_event = event
+
     def shutdown(self) -> bool:
         """Retry bounded transport cleanup and report whether it completed."""
         return self._transport.shutdown()

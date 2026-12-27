@@ -74,9 +74,8 @@ class MeetingCaptureWidget(QWidget):
             ).start()
         self.model_size.activated.connect(self._remember_model)
         self.model_help = QLabel(
-            "Final transcription runs after the recording is saved. "
-            "If the model is unavailable, the recording remains saved "
-            "and transcription can be retried later.",
+            "Download the selected Faster Whisper model in Preferences → Models before recording. "
+            "Transcription runs after recording. If it fails, audio remains saved for retry.",
             self,
         )
         self.model_help.setWordWrap(True)

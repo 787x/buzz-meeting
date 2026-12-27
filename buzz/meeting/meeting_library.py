@@ -6,6 +6,9 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Protocol
+from pathlib import Path
+from platformdirs import user_data_dir
+from buzz.meeting.record_edits import meeting_title
 
 from buzz.meeting.meeting_audio_tracks import (
     MeetingAudioTracksOutcome,
@@ -58,6 +61,8 @@ class MeetingLibraryEntry:
     audio_state: MeetingAudioTracksState
     audio_outcome: MeetingAudioTracksOutcome | None
 
+    title: str = ""
+
     @property
     def display_at(self) -> datetime:
         return self.started_at or self.created_at
@@ -79,11 +84,20 @@ class MeetingLibraryRepository(Protocol):
 class MeetingLibraryService:
     """Decode and semantically order fresh meeting header reads."""
 
-    def __init__(self, repository: MeetingLibraryRepository) -> None:
+    def __init__(
+        self, repository: MeetingLibraryRepository, root: Path | None = None
+    ) -> None:
         self._repository = repository
+        self._root = root or Path(user_data_dir("Buzz")) / "meetings"
 
     def list_meetings(self) -> tuple[MeetingLibraryEntry, ...]:
-        entries = [self._decode(record) for record in self._repository.list_meetings()]
+        from dataclasses import replace
+
+        entries = []
+        for record in self._repository.list_meetings():
+            entry = self._decode(record)
+            folder = self._root / str(entry.session_id)
+            entries.append(replace(entry, title=meeting_title(folder)))
         entries.sort(key=lambda entry: str(entry.session_id))
         entries.sort(key=lambda entry: entry.created_at, reverse=True)
         entries.sort(key=lambda entry: entry.display_at, reverse=True)
@@ -91,8 +105,9 @@ class MeetingLibraryService:
 
     @classmethod
     def _decode(cls, record: MeetingLibraryRecord) -> MeetingLibraryEntry:
+        identity = cls._decode_uuid(record.session_id)
         return MeetingLibraryEntry(
-            session_id=cls._decode_uuid(record.session_id),
+            session_id=identity,
             remote_source_kind=cls._decode_enum(
                 record.remote_source_kind,
                 MeetingRemoteSourceKind,

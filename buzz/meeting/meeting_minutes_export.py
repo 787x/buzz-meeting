@@ -25,6 +25,7 @@ __all__ = [
 class MeetingMinutesMetadata:
     meeting_at: datetime
     duration_ns: int | None = None
+    include_citations: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.meeting_at, datetime):
@@ -95,6 +96,12 @@ def _build_meeting_minutes_plan(
     summary: MeetingSummary,
     metadata: MeetingMinutesMetadata,
 ) -> _MeetingMinutesPlan:
+    def citation(item):
+        if not metadata.include_citations or item.source_start_ns is None:
+            return ""
+        sec = item.source_start_ns // 1_000_000_000
+        return f" ({sec//3600:02}:{sec//60%60:02}:{sec%60:02})"
+
     title = _normalize_user_text(
         summary.title if summary.title is not None else "Meeting Minutes"
     )
@@ -123,7 +130,7 @@ def _build_meeting_minutes_plan(
 
     topics = tuple(
         _TopicPlan(
-            title=_normalize_user_text(topic.title),
+            title=_normalize_user_text(topic.title) + citation(topic),
             summary=(
                 _normalize_user_text(topic.summary)
                 if topic.summary is not None
@@ -142,7 +149,8 @@ def _build_meeting_minutes_plan(
         )
 
     decisions = tuple(
-        _normalize_user_text(decision.text) for decision in summary.decisions
+        _normalize_user_text(decision.text) + citation(decision)
+        for decision in summary.decisions
     )
     if decisions:
         sections.append(
@@ -155,7 +163,7 @@ def _build_meeting_minutes_plan(
 
     actions = tuple(
         _ActionPlan(
-            task=_normalize_user_text(action.task),
+            task=_normalize_user_text(action.task) + citation(action),
             owner=(
                 _normalize_user_text(action.owner) if action.owner is not None else None
             ),
@@ -173,7 +181,8 @@ def _build_meeting_minutes_plan(
         )
 
     questions = tuple(
-        _normalize_user_text(question.text) for question in summary.open_questions
+        _normalize_user_text(question.text) + citation(question)
+        for question in summary.open_questions
     )
     if questions:
         sections.append(
@@ -184,7 +193,9 @@ def _build_meeting_minutes_plan(
             )
         )
 
-    risks = tuple(_normalize_user_text(risk.text) for risk in summary.risks)
+    risks = tuple(
+        _normalize_user_text(risk.text) + citation(risk) for risk in summary.risks
+    )
     if risks:
         sections.append(
             _MeetingMinutesSection(

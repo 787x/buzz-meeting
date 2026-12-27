@@ -220,7 +220,11 @@ def test_public_api_is_exact() -> None:
 
 def test_metadata_is_frozen_and_slotted() -> None:
     metadata = MeetingMinutesMetadata(_MEETING_AT, None)
-    assert type(metadata).__slots__ == ("meeting_at", "duration_ns")
+    assert type(metadata).__slots__ == (
+        "meeting_at",
+        "duration_ns",
+        "include_citations",
+    )
     with pytest.raises(AttributeError):
         metadata.duration_ns = 1  # type: ignore[misc]
 

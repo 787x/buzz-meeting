@@ -78,7 +78,7 @@ class NotesConfigurationDialog(QDialog):
         self.key = QLineEdit(self)
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
         self.message = QLabel(
-            "Only transcript text is sent. A blank key sends no Authorization header.",
+            "Sends meeting title, date, transcript, speaker labels, timestamps, instructions and partial notes. A blank key sends no Authorization header.",
             self,
         )
         self.message.setWordWrap(True)
