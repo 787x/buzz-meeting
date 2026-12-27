@@ -6,6 +6,7 @@ on:
       - main
     tags:
       - "*"
+      - "!meeting-v**"
   pull_request:
 
 concurrency:

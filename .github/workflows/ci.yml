@@ -5,6 +5,7 @@ on:
       - main
     tags:
       - "*"
+      - "!meeting-v**"
   pull_request:
   workflow_dispatch:
 
@@ -425,7 +426,7 @@ jobs:
           # This should be re-enabled if we can get AppImage size under ~2GB
           # - os: ubuntu-latest 
     needs: [build, test]
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/meeting-v')
     steps:
       - uses: actions/checkout@v7
         with:

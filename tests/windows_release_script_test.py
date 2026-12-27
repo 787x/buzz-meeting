@@ -1,6 +1,7 @@
 """Execute release gates against disposable Git repositories, never origin online."""
 
 import os
+import runpy
 from pathlib import Path
 import shutil
 import subprocess
@@ -407,10 +408,90 @@ def test_ci_dispatch_and_meeting_tag_publish_boundary():
     assert workflow["jobs"]["publish_pypi"]["if"] == (
         "startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/meeting-v')"
     )
-    release_jobs = [
-        job
-        for name, job in workflow["jobs"].items()
-        if name != "publish_pypi"
-        and job.get("if") == "startsWith(github.ref, 'refs/tags/')"
+    assert workflow["jobs"]["release"]["if"] == workflow["jobs"]["publish_pypi"]["if"]
+    assert "!meeting-v**" in triggers["push"]["tags"]
+    snap = yaml.safe_load((ROOT / ".github/workflows/snapcraft.yml").read_text())
+    assert "!meeting-v**" in snap.get("on", snap.get(True))["push"]["tags"]
+
+
+def test_windows_release_permissions_and_dependencies():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/windows-release.yml").read_text()
+    )
+    events = workflow.get("on", workflow.get(True))
+    assert events["push"] == {"branches": ["main"], "tags": ["meeting-v*"]}
+    assert not events["workflow_dispatch"]["inputs"]["release_tag"]["required"]
+    assert workflow["permissions"] == {"contents": "read"}
+    jobs = workflow["jobs"]
+    assert jobs["install"]["needs"] == "build"
+    assert "permissions" not in jobs["build"] and "permissions" not in jobs["install"]
+    publish = jobs["publish"]
+    assert publish["permissions"] == {"contents": "write"}
+    assert publish["needs"] == ["build", "install"]
+    assert "github.event_name == 'push'" in publish["if"]
+    assert "github.event_name == 'workflow_dispatch'" in publish["if"]
+    assert "pull_request" not in publish["if"]
+    assert not any("checkout" in step.get("uses", "") for step in publish["steps"])
+
+
+def test_windows_build_only_and_release():
+    release_tag = runpy.run_path(str(ROOT / "scripts/windows_release.py"))[
+        "release_tag"
     ]
-    assert release_jobs, "Meeting tags must retain GitHub release artifact publication"
+
+    main = "refs/heads/main"
+    rc = "meeting-v1.4.7-rc.1"
+    stable = "meeting-v1.4.7"
+    assert release_tag("1.4.7", "pull_request", "refs/pull/1/merge", stable) == ""
+    assert release_tag("1.4.7", "push", main, stable) == ""
+    assert release_tag("1.4.7", "workflow_dispatch", main, "") == ""
+    for tag in (stable, rc):
+        assert release_tag("1.4.7", "workflow_dispatch", main, tag) == tag
+        assert release_tag("1.4.7", "push", "refs/tags/" + tag, "") == tag
+    with pytest.raises(ValueError):
+        release_tag("1.4.7", "workflow_dispatch", "refs/heads/feature", stable)
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        "meeting-v1.4.8",
+        "meeting-v1x4x7",
+        "meeting-v1.4.7-rc.0",
+        "meeting-v1.4.7-rc.01",
+        "meeting-v1.4.7-20261001",
+        "v1.4.7",
+        "meeting-v1.4.7\ntag=wrong",
+        "meeting-v1.4.7; echo bad",
+    ],
+)
+def test_invalid_windows_publish_tag(tag):
+    release_tag = runpy.run_path(str(ROOT / "scripts/windows_release.py"))[
+        "release_tag"
+    ]
+
+    with pytest.raises(ValueError):
+        release_tag("1.4.7", "workflow_dispatch", "refs/heads/main", tag)
+    with pytest.raises(ValueError):
+        release_tag("1.4.7", "push", "refs/tags/" + tag, "")
+
+
+def test_windows_release_files(tmp_path):
+    import hashlib
+
+    package = runpy.run_path(str(ROOT / "scripts/windows_release.py"))["package"]
+
+    exe = tmp_path / "Buzz-1.4.7-windows.exe"
+    with pytest.raises(FileNotFoundError):
+        package(tmp_path, "1.4.7", "", "sha", "url")
+    exe.write_bytes(b"installer")
+    package(tmp_path, "1.4.7", "meeting-v1.4.7-rc.1", "abc123", "run-url")
+    digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+    assert (
+        tmp_path / "SHA256SUMS.txt"
+    ).read_bytes() == f"{digest}  {exe.name}\n".encode()
+    notes = (tmp_path / "RELEASE_NOTES.md").read_text(encoding="utf-8")
+    assert "abc123" in notes and "run-url" in notes and "meeting-v1.4.7-rc.1" in notes
+    (tmp_path / "Buzz-1.4.7-windows-1.bin").touch()
+    with pytest.raises(ValueError, match="Split"):
+        package(tmp_path, "1.4.7", "", "abc123", "run-url")

@@ -52,6 +52,12 @@ AI Notes
 
 从本项目 Releases 选择已发布版本，或使用可信的本地构建。1.4.7 的安装入口为 `Buzz-1.4.7-windows.exe`，按向导安装后从开始菜单打开 Buzz，无需 Python 或 Git。旧版 1.4.5 如附带分卷，需要将同一版本的 EXE 和全部 BIN 放在同一目录。新版使用 CPU 版 Torch，CUDA 可选。
 
+### Windows 自动构建与发布
+
+每次合并到 `main` 后，[Windows Build & Release](https://github.com/787x/buzz-meeting/actions/workflows/windows-release.yml) 独立构建安装包。在运行页面确认 `build` 和 `install` 均成功后，可下载保留 14 天的 `Buzz-Meeting-Windows-x64` 测试产物。普通用户请优先从 [Releases](https://github.com/787x/buzz-meeting/releases) 下载安装包。
+
+维护者可在 Actions 中选择 **Run workflow → main**。留空 `release_tag` 只构建，填写 `meeting-v1.4.7-rc.1` 会公开发布候选版，填写 `meeting-v1.4.7` 会公开发布正式版。推送相同格式的 Git 标签也会直接触发发布。版本号须匹配项目，发布前请完成[验收清单](docs/meeting/RELEASE_CHECKLIST.md)。
+
 ### Windows SmartScreen
 
 当前 Windows Preview 可能没有代码签名。
