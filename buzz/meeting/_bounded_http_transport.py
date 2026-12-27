@@ -56,6 +56,7 @@ class BoundedHttpTransport:
 
     def __init__(self) -> None:
         self._owned: _OwnedTransport | None = None
+        self.cancel_event = None
 
     @property
     def cleanup_required(self) -> bool:
@@ -120,7 +121,16 @@ class BoundedHttpTransport:
 
         try:
             start_gate.set()
-            process.join(_remaining_seconds(deadline))
+            if self.cancel_event is None:
+                process.join(_remaining_seconds(deadline))
+            else:
+                while (
+                    process.is_alive()
+                    and (remaining := _remaining_seconds(deadline)) > 0
+                ):
+                    if self.cancel_event.is_set():
+                        raise BoundedHttpTransportError
+                    process.join(min(0.15, remaining))
             if process.is_alive():
                 cleanup_complete = self.shutdown()
                 if not cleanup_complete:

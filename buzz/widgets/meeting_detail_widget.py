@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import logging
+from PyQt6.QtCore import QFile, QSaveFile, QIODevice, QUrl
+from PyQt6.QtGui import QDesktopServices
+from buzz.meeting.record_edits import meeting_title
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -170,6 +173,8 @@ class TranscriptView(QPlainTextEdit):
 class MeetingDetailWidget(QWidget):
     """One reusable detail window; every refresh re-reads all aggregates."""
 
+    library_changed = pyqtSignal()
+
     def __init__(
         self,
         detail_service: MeetingDetailService,
@@ -273,6 +278,9 @@ class MeetingDetailWidget(QWidget):
         self.versions.activated.connect(self._version_changed)
         self.version_id = None
         versions.addWidget(self.versions)
+        original = QPushButton(_("Original text…"))
+        original.clicked.connect(self._original)
+        versions.addWidget(original)
         self.reprocess_button = QPushButton(_("Transcribe again…"))
         self.reprocess_button.clicked.connect(self._reprocess)
         versions.addWidget(self.reprocess_button)
@@ -381,8 +389,22 @@ class MeetingDetailWidget(QWidget):
                 self._meeting_notes, NotesConfiguration(), self.tabs
             )
             self.tabs.addTab(self.notes_panel, _("AI Notes"))
+            self.notes_panel.locate.connect(self._locate)
+            notes = QPushButton(_("AI Notes"))
+            notes.clicked.connect(lambda: self.tabs.setCurrentWidget(self.notes_panel))
+            versions.addWidget(notes)
         info = QWidget(self.tabs)
         info_layout = QVBoxLayout(info)
+        controls = QHBoxLayout()
+        for label, callback in (
+            (_("Rename…"), self._rename),
+            (_("Open recording folder"), self._folder),
+            (_("Delete meeting…"), self._delete),
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(callback)
+            controls.addWidget(button)
+        info_layout.addLayout(controls)
         info_layout.addWidget(metadata_group)
         info_layout.addWidget(audio_group, 1)
         self.caption_group = QGroupBox(_("Live captions (preliminary)"))
@@ -393,10 +415,139 @@ class MeetingDetailWidget(QWidget):
         info_layout.addWidget(self.caption_group, 1)
         self.tabs.addTab(info, _("Info"))
 
+    def _folder(self):
+        if self._snapshot and self._snapshot.meeting.microphone:
+            path = self._snapshot.meeting.microphone.path.parent
+            if QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                return
+        self.state_label.setText(_("Meeting folder unavailable."))
+
+    def _rename(self):
+        if not self._snapshot or not self._snapshot.meeting.microphone:
+            return
+        folder = self._snapshot.meeting.microphone.path.parent
+        title, ok = QInputDialog.getText(
+            self, _("Rename meeting"), _("Title"), text=meeting_title(folder)
+        )
+        if ok and title.strip():
+            data = title.strip()[:256].encode("utf8")
+            output = QSaveFile(str(folder / "title.txt"))
+            if (
+                not output.open(QIODevice.OpenModeFlag.WriteOnly)
+                or output.write(data) != len(data)
+                or not output.commit()
+            ):
+                self.state_label.setText(_("Cannot save meeting title."))
+                return
+            self.refresh()
+            self.library_changed.emit()
+
+    def _delete(self):
+        if not self._snapshot:
+            return
+        identity = self._current_meeting_id
+        if (
+            QMessageBox.warning(
+                self,
+                _("Delete meeting"),
+                _(
+                    "Permanently delete all transcript versions, speaker edits and notes for this meeting and move its entire recording folder to Trash? Separate exports elsewhere remain."
+                )
+                + "\n"
+                + str(identity),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        if (
+            identity != self._current_meeting_id
+            or (self._final_transcription and self._final_transcription.pending)
+            or (self._speaker_generation and self._speaker_generation.busy)
+            or (
+                self._meeting_notes
+                and (
+                    self._meeting_notes.busy
+                    or identity in self._meeting_notes.candidates
+                )
+            )
+        ):
+            self.state_label.setText(
+                _("Finish processing or resolve pending saves first.")
+            )
+            return
+        self._stop_preview()
+        try:
+            path = self._detail_service.delete_finished(identity)
+        except Exception:
+            self.state_label.setText(
+                _("Could not delete meeting. Check recording status and storage.")
+            )
+            return
+        if self._meeting_notes:
+            self._meeting_notes.manual_contexts.pop(identity, None)
+            self._meeting_notes.references.pop(identity, None)
+        if path.exists() and not QFile.moveToTrash(str(path))[0]:
+            QMessageBox.warning(
+                self,
+                _("Recording folder retained"),
+                _("Database records deleted. Folder could not move to Trash: ")
+                + str(path),
+            )
+        self.library_changed.emit()
+        self._current_meeting_id = self._snapshot = None
+        self.close()
+
+    def _original(self):
+        if not self._snapshot or not self._snapshot.transcript:
+            return
+        from PyQt6.QtWidgets import QDialog
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(_("Original transcript"))
+        dialog.resize(740, 510)
+        layout = QVBoxLayout(dialog)
+        view = QPlainTextEdit()
+        view.setReadOnly(True)
+        text = "\n".join(segment.text for segment in self._snapshot.transcript.segments)
+        view.setPlainText(text)
+        layout.addWidget(view)
+        export = QPushButton(_("Export original TXT"))
+        export.clicked.connect(lambda: self._export_record(original=text))
+        layout.addWidget(export)
+        dialog.exec()
+
+    def _locate(self, generation, start):
+        latest = (
+            self._snapshot
+            and self._snapshot.final_generation
+            and not self.version_id
+            and self._snapshot.final_generation.generation_id == generation
+        )
+        self.version_id = None if latest else generation
+        self.refresh()
+        if self._snapshot and self._snapshot.transcript and self._lines:
+            for row, segment in enumerate(self._snapshot.transcript.segments):
+                if segment.start_ns == start:
+                    self.tabs.setCurrentIndex(0)
+                    cursor = self.transcript_edit.textCursor()
+                    cursor.setPosition(
+                        self.transcript_edit.document()
+                        .findBlockByNumber(row)
+                        .position()
+                    )
+                    cursor.select(cursor.SelectionType.BlockUnderCursor)
+                    self.transcript_edit.setTextCursor(cursor)
+                    self.transcript_edit.centerCursor()
+                    return
+        self.state_label.setText(_("Source transcript unavailable."))
+
     def open_meeting(self, meeting_id: uuid.UUID) -> None:
         self.version_id = None
         if meeting_id != self._current_meeting_id:
             self.tabs.setCurrentIndex(0)
+        self._stop_preview()
         self._current_meeting_id = meeting_id
         self._snapshot = None
         self._clear_presentation()
@@ -432,10 +583,7 @@ class MeetingDetailWidget(QWidget):
         self.setWindowTitle(_("Meeting Details"))
         if snapshot.meeting.microphone:
             folder = snapshot.meeting.microphone.path.parent
-            try:
-                self.setWindowTitle((folder / "title.txt").read_text(encoding="utf8"))
-            except (OSError, ValueError):
-                pass
+            self.setWindowTitle(meeting_title(folder) or _("Meeting Details"))
             try:
                 captions = (folder / "captions.txt").read_text(encoding="utf8")
             except (OSError, ValueError):
@@ -708,7 +856,7 @@ class MeetingDetailWidget(QWidget):
             self.line_speaker.currentData(),
         )
 
-    def _export_record(self):
+    def _export_record(self, checked=False, *, original=None):
         path, _filter = QFileDialog.getSaveFileName(
             self, _("Export transcript"), "meeting.txt", "Text (*.txt)"
         )
@@ -718,7 +866,11 @@ class MeetingDetailWidget(QWidget):
                 if destination.suffix.lower() != ".txt":
                     destination = Path(path + ".txt")
                 with destination.open("x", encoding="utf8") as stream:
-                    stream.write(self.transcript_edit.toPlainText())
+                    stream.write(
+                        original
+                        if original is not None
+                        else self.transcript_edit.toPlainText()
+                    )
             except OSError as exc:
                 self.state_label.setText(str(exc))
 

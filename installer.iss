@@ -4,7 +4,10 @@
 #define AppName "Buzz"
 #define AppExeName "Buzz.exe"
 #define AppIconPath "buzz\assets\buzz.ico"
-#define AppSourcePath "dist\Buzz\*"
+#ifndef BundleRoot
+#define BundleRoot "dist\Buzz"
+#endif
+#define AppSourcePath BundleRoot + "\*"
 #define OutputDir "dist"
 #define AppRegKey "Software\Buzz"
 
@@ -60,8 +63,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: {#AppSourcePath}; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Ship the OpenSSL pair next to Buzz.exe so a system OpenSSL on PATH can't shadow libcrypto
 ; while libssl is still loaded from the bundle (mismatched pair => "CRYPTO_calloc not found").
-Source: "dist\Buzz\_internal\libssl-3-x64.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "dist\Buzz\_internal\libcrypto-3-x64.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#BundleRoot}\_internal\libssl-3-x64.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#BundleRoot}\_internal\libcrypto-3-x64.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 ; DotLocal redirection: forces the loader to prefer {app} for DLL resolution.
 Source: "buzz\assets\Buzz.exe.local"; DestDir: "{app}"; Flags: ignoreversion
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
@@ -94,7 +97,7 @@ begin
   if CurUninstallStep = usPostUninstall then
   begin
     if RegKeyExists(HKEY_CURRENT_USER, '{#AppRegKey}') then
-      if SuppressibleMsgBox('Do you want to delete Buzz settings and saved files?', mbConfirmation, MB_YESNO, IDNO) = IDYES
+      if SuppressibleMsgBox('Delete all Buzz data, including meeting recordings, transcripts, speaker edits, notes, downloaded models and settings? This cannot be undone.', mbConfirmation, MB_YESNO, IDNO) = IDYES
       then
       begin
         RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, '{#AppRegKey}');

@@ -65,13 +65,15 @@ class MeetingSummaryTranscriptEntry:
     ``speaker_name`` is structurally validated here but semantic
     provenance (populating only from a reviewed speaker's
     ``display_name``, otherwise ``None``) is the responsibility of
-    the future request assembler.
+    the request assembler.
     """
 
     text: str
     source_start_ns: int
     source_end_ns: int
     speaker_name: str | None
+    inferred: bool = False
+    speaker_spans: tuple[tuple[int, int, str | None, bool], ...] = ()
 
     def __post_init__(self) -> None:
         _require_nonempty_text(self.text, "text")
@@ -94,7 +96,7 @@ class MeetingSummaryTranscriptEntry:
 class MeetingSummaryRequest:
     """Provider-independent immutable summary request.
 
-    Contains no meeting metadata, IDs, or persistence state.
+    Carries optional meeting title, time and guidance without database IDs.
     Transcript ordering is canonical; the request validator
     rejects chronological regression but never re-sorts.
     """
@@ -102,6 +104,9 @@ class MeetingSummaryRequest:
     schema_version: int
     prompt_version: int
     transcript: tuple[MeetingSummaryTranscriptEntry, ...]
+    meeting_title: str = ""
+    meeting_at: str = ""
+    guidance: str = ""
 
     def __post_init__(self) -> None:
         _require_int(self.schema_version, "schema_version")

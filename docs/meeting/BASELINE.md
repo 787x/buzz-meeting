@@ -6,7 +6,7 @@
 - 数据库增加普通转写和片段元数据、插件标识和参数。旧行使用空元数据和空插件配置。升级前备份数据库与关联目录，避免用旧程序回写新库。
 - Python 3.13 x64 和 uv.lock 为依赖基准。Demucs 改用 PyPI，旧工作树可能留下未跟踪的 demucs_repo，构建不再使用它。保留 whisper.cpp、whisper_diarization、deepmultilingualpunctuation 和 ctc_forced_aligner 四个子模块。构建脚本会应用 patches 下的补丁。
 - Windows 使用 CPU Torch 2.8.0，可选 CUDA 12.9。whisper.cpp 使用独立的 Vulkan 路径。安装版 CUDA 下载、重启切换、长音频和真实双轨设备需单独验证。构建命令见根 README，发布检查见 RELEASE_CHECKLIST.md。
-- 当前界面已有独立会议入口、详情、显式说话人生成与审核、API 和手动纪要及导出。自动化测试覆盖部分模拟流程。下一阶段验证录制到审核的完整操作，再完成纪要、资料管理与发布验收。
+- 当前界面已有独立会议入口、详情、显式说话人生成与审核、API 和手动纪要及导出。1.4.7 Preview 已加入分段生成、纪要修订、来源核对和会议资料管理。安装版验收进度见 [验证记录](VERIFICATION.md)。
 
 ## 历史记录（仅适用于 PR0）
 

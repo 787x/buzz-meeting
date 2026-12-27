@@ -107,7 +107,13 @@ class _GenerationWorker(QObject):
         try:
             analyses = []
             service = self.service_factory(self.force_cpu)
+            # A silent microphone is normal when listening to a remote talk.
+            # NeMo aborts on silence. A track without words has nothing to
+            # attribute, so keep its review state NOT_PROVIDED.
+            spoken_roles = {word.source_role for word in self.source.words}
             for audio in self.source.audio:
+                if audio.role not in spoken_roles:
+                    continue
                 turns = service.diarize(self.decoder(audio.path))
                 analyses.append(
                     SpeakerReviewTrackAnalysis(

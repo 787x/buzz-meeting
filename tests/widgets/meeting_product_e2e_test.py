@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import soundfile as sf
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QCoreApplication, QEvent, Qt
 from PyQt6.QtSql import QSqlQuery
 from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
@@ -69,7 +69,10 @@ def qapp_cls():
 @pytest.fixture
 def product(db, tmp_path, qtbot, monkeypatch):
     monkeypatch.setattr("buzz.meeting.live_preview.local_model", lambda size: None)
-    monkeypatch.setattr("buzz.widgets.meeting_capture_widget.recommend_local_model", lambda results: None)
+    monkeypatch.setattr(
+        "buzz.widgets.meeting_capture_widget.recommend_local_model",
+        lambda results: None,
+    )
     storage = MeetingStorage(QSqlMeetingRepository(db), root=tmp_path / "meetings")
     repository = QSqlMeetingTranscriptionRepository(db)
     reader = FinalTranscriptionReadService(repository)
@@ -118,7 +121,9 @@ def product(db, tmp_path, qtbot, monkeypatch):
     )
     window = MainWindow(
         Mock(spec=TranscriptionService),
-        MeetingLibraryService(QSqlMeetingLibraryRepository(db)),
+        MeetingLibraryService(
+            QSqlMeetingLibraryRepository(db), root=tmp_path / "meetings"
+        ),
         detail,
         reviews,
         Mock(),
@@ -129,7 +134,6 @@ def product(db, tmp_path, qtbot, monkeypatch):
     )
     window.new_meeting_action.trigger()
     assert window.meeting_capture_widget.windowTitle() == "New Meeting"
-    qtbot.addWidget(window)
     result = SimpleNamespace(
         storage=storage,
         reader=reader,
@@ -169,6 +173,10 @@ def product(db, tmp_path, qtbot, monkeypatch):
     final.close()
     window.meeting_capture_widget.close()
     window.close()
+    # Destroy the complete Qt window hierarchy before the next scenario
+    # replaces the default QSql connection and starts its own workers.
+    window.deleteLater()
+    QCoreApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
 
 
 def reviewable_final(product, qtbot):
@@ -289,6 +297,10 @@ def test_product_workspace_transcript_speakers_manual_notes_and_minutes(
     assert widget.tabs.currentIndex() == 1
     widget.name_edit.setText("Meeting participant")
     widget.save_name_button.click()
+    assert any(
+        e.speaker_name == "Meeting participant" and e.inferred
+        for e in p.notes.prepare(identity).request.transcript
+    )
     widget.tabs.setCurrentIndex(0)
     widget.transcript_edit.selectAll()
     widget.line_speaker.setCurrentIndex(1)
@@ -315,7 +327,11 @@ def test_product_workspace_transcript_speakers_manual_notes_and_minutes(
     assert not p.requests and not p.summaries.list_for_meeting(identity)
 
     def import_manual(dialog):
-        dialog.input.setPlainText(meeting_summary_to_json(p.provider.result))
+        dialog.input.setPlainText(
+            p.notes.references[identity]
+            + "\n"
+            + meeting_summary_to_json(p.provider.result)
+        )
         dialog.strict.click()
         return dialog.result()
 
@@ -926,3 +942,58 @@ def test_exit_during_recording_reopen_and_start(product, qtbot, monkeypatch):
     transcribe(SimpleNamespace(adapter=adapter, final=final), qtbot)
     assert authoritative(p, identity).transcript.segments
     window.close()
+
+
+def test_notes_correction_citation_and_delete(product, qtbot, monkeypatch):
+    from buzz.meeting.meeting_summary import Decision
+    from PyQt6.QtWidgets import QMessageBox
+    from PyQt6.QtCore import QFile
+
+    p = product
+    identity, stored, source = reviewable_final(p, qtbot)
+    detail = p.window.meeting_detail_widget
+    monkeypatch.setattr(
+        "PyQt6.QtWidgets.QInputDialog.getMultiLineText",
+        lambda *args: ("改后的发言", True),
+    )
+    detail.correct_button.click()
+    monkeypatch.setattr(
+        "PyQt6.QtWidgets.QInputDialog.getText",
+        lambda *args, **kwargs: ("项目例会", True),
+    )
+    detail._rename()
+    p.window.on_meetings_action_triggered()
+    library = p.window.meetings_library_widget
+    library.search.setText("例会")
+    assert library.table_model.rowCount() == 1
+    library.search.setText("different title")
+    assert library.table_model.rowCount() == 0
+    request = p.notes.copy_request(identity)
+    assert "改后的发言" in request and "项目例会" in request
+    segment = source.transcript.segments[-1]
+    result = replace(
+        p.provider.result,
+        decisions=(Decision("决定", segment.start_ns, segment.end_ns),),
+    )
+    artifact = p.notes.import_response(identity, meeting_summary_to_json(result))
+    panel = detail.notes_panel
+    detail.tabs.setCurrentWidget(panel)
+    panel.links.activated.emit(1)
+    assert detail.tabs.currentIndex() == 0
+    assert segment.text in detail.transcript_edit.textCursor().selectedText()
+    monkeypatch.setattr(
+        QMessageBox, "warning", lambda *args: QMessageBox.StandardButton.No
+    )
+    detail._delete()
+    assert p.summaries.load(artifact.summary_id) == artifact
+    monkeypatch.setattr(
+        QMessageBox, "warning", lambda *args: QMessageBox.StandardButton.Yes
+    )
+    moved = []
+    monkeypatch.setattr(
+        QFile, "moveToTrash", lambda folder: (True, moved.append(folder))
+    )
+    detail._delete()
+    assert moved == [str(stored.microphone.path.parent)]
+    assert p.storage.load(identity) is None
+    assert p.summaries.load(artifact.summary_id) is None

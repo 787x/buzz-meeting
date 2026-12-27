@@ -21,6 +21,7 @@ class TestGetCudaTargetDir:
         site_packages = _make_env(tmp_path)
 
         from buzz.cuda_setup import _get_cuda_target_dir
+
         assert _get_cuda_target_dir() == site_packages
 
     def test_ignores_an_unrelated_snap(self, monkeypatch, tmp_path):
@@ -33,6 +34,7 @@ class TestGetCudaTargetDir:
         _make_env(tmp_path)
 
         from buzz.cuda_setup import _get_cuda_target_dir
+
         assert _get_cuda_target_dir() != tmp_path / "cuda_env"
 
     def test_returns_flatpak_env_site_packages(self, monkeypatch, tmp_path):
@@ -44,6 +46,7 @@ class TestGetCudaTargetDir:
         site_packages = _make_env(tmp_path / "buzz")
 
         from buzz.cuda_setup import _get_cuda_target_dir
+
         assert _get_cuda_target_dir() == site_packages
 
     def test_returns_windows_env_site_packages(self, monkeypatch, tmp_path):
@@ -57,6 +60,7 @@ class TestGetCudaTargetDir:
         monkeypatch.setattr("buzz.cuda_manager.get_cuda_root_dir", lambda: tmp_path)
 
         from buzz.cuda_setup import _get_cuda_target_dir
+
         assert _get_cuda_target_dir() == site_packages
 
     def test_returns_none_when_not_installed(self, monkeypatch, tmp_path):
@@ -67,6 +71,7 @@ class TestGetCudaTargetDir:
         monkeypatch.setattr("buzz.cuda_manager.get_cuda_root_dir", lambda: tmp_path)
 
         from buzz.cuda_setup import _get_cuda_target_dir
+
         assert _get_cuda_target_dir() is None
 
 
@@ -79,6 +84,7 @@ class TestGetSitePackagesDirs:
         monkeypatch.delenv("FLATPAK_ID", raising=False)
 
         from buzz.cuda_setup import _get_site_packages_dirs
+
         dirs = _get_site_packages_dirs()
 
         assert cuda_target in dirs
@@ -90,6 +96,7 @@ class TestGetSitePackagesDirs:
         monkeypatch.delenv("FLATPAK_ID", raising=False)
 
         from buzz.cuda_setup import _get_site_packages_dirs
+
         dirs = _get_site_packages_dirs()
         assert isinstance(dirs, list)
 
@@ -100,6 +107,7 @@ class TestCollectCudaLibDirs:
         torch_lib.mkdir(parents=True)
 
         from buzz.cuda_setup import _collect_cuda_lib_dirs
+
         dirs = _collect_cuda_lib_dirs(tmp_path)
         assert str(torch_lib) in dirs
 
@@ -108,11 +116,13 @@ class TestCollectCudaLibDirs:
         nvidia_cublas.mkdir(parents=True)
 
         from buzz.cuda_setup import _collect_cuda_lib_dirs
+
         dirs = _collect_cuda_lib_dirs(tmp_path)
         assert str(nvidia_cublas) in dirs
 
     def test_returns_empty_when_no_dirs_exist(self, tmp_path):
         from buzz.cuda_setup import _collect_cuda_lib_dirs
+
         dirs = _collect_cuda_lib_dirs(tmp_path)
         assert dirs == []
 
@@ -129,6 +139,7 @@ class TestGetNvidiaPackageLibDirs:
 
         with patch("buzz.cuda_setup._get_site_packages_dirs", return_value=[sp]):
             from buzz.cuda_setup import _get_nvidia_package_lib_dirs
+
             dirs = _get_nvidia_package_lib_dirs()
 
         assert nvidia_lib in dirs
@@ -144,6 +155,7 @@ class TestGetNvidiaPackageLibDirs:
 
         with patch("buzz.cuda_setup._get_site_packages_dirs", return_value=[sp]):
             from buzz.cuda_setup import _get_nvidia_package_lib_dirs
+
             dirs = _get_nvidia_package_lib_dirs()
 
         assert torch_lib in dirs
@@ -157,18 +169,24 @@ class TestSetupLinuxCuda:
         monkeypatch.delenv("BUZZ_CUDA_SETUP_DONE", raising=False)
 
         with patch("buzz.cuda_setup._get_cuda_target_dir", return_value=None):
-            with patch("buzz.cuda_setup._collect_site_packages_cuda_lib_dirs", return_value=[]):
+            with patch(
+                "buzz.cuda_setup._collect_site_packages_cuda_lib_dirs", return_value=[]
+            ):
                 with patch("multiprocessing.parent_process", return_value=None):
                     from buzz.cuda_setup import _setup_linux_cuda
+
                     _setup_linux_cuda()  # should not raise
 
     def test_skips_when_cuda_target_does_not_exist(self, monkeypatch, tmp_path):
         monkeypatch.delenv("BUZZ_CUDA_SETUP_DONE", raising=False)
         nonexistent = tmp_path / "nonexistent"
         with patch("buzz.cuda_setup._get_cuda_target_dir", return_value=nonexistent):
-            with patch("buzz.cuda_setup._collect_site_packages_cuda_lib_dirs", return_value=[]):
+            with patch(
+                "buzz.cuda_setup._collect_site_packages_cuda_lib_dirs", return_value=[]
+            ):
                 with patch("multiprocessing.parent_process", return_value=None):
                     from buzz.cuda_setup import _setup_linux_cuda
+
                     _setup_linux_cuda()  # should not raise
 
     def test_skips_when_no_torch_lib(self, monkeypatch, tmp_path):
@@ -176,9 +194,12 @@ class TestSetupLinuxCuda:
         cuda_target = tmp_path / "cuda_packages"
         cuda_target.mkdir()
         with patch("buzz.cuda_setup._get_cuda_target_dir", return_value=cuda_target):
-            with patch("buzz.cuda_setup._collect_site_packages_cuda_lib_dirs", return_value=[]):
+            with patch(
+                "buzz.cuda_setup._collect_site_packages_cuda_lib_dirs", return_value=[]
+            ):
                 with patch("multiprocessing.parent_process", return_value=None):
                     from buzz.cuda_setup import _setup_linux_cuda
+
                     _setup_linux_cuda()  # should not raise
 
     def test_reexecs_when_sentinel_not_set(self, monkeypatch, tmp_path):
@@ -190,11 +211,16 @@ class TestSetupLinuxCuda:
         monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
 
         with patch("buzz.cuda_setup._get_cuda_target_dir", return_value=cuda_target):
-            with patch("buzz.cuda_setup._collect_cuda_lib_dirs", return_value=[str(torch_lib)]):
+            with patch(
+                "buzz.cuda_setup._collect_cuda_lib_dirs", return_value=[str(torch_lib)]
+            ):
                 with patch("multiprocessing.parent_process", return_value=None):
                     with patch("os.execv", side_effect=OSError("test")):
-                        with patch("buzz.cuda_setup._preload_linux_libraries_fallback") as mock_fallback:
+                        with patch(
+                            "buzz.cuda_setup._preload_linux_libraries_fallback"
+                        ) as mock_fallback:
                             from buzz.cuda_setup import _setup_linux_cuda
+
                             _setup_linux_cuda()
 
                     mock_fallback.assert_called_once()
@@ -209,6 +235,7 @@ class TestSetupLinuxCuda:
         with patch("buzz.cuda_setup._get_cuda_target_dir", return_value=cuda_target):
             with patch("os.execv") as mock_execv:
                 from buzz.cuda_setup import _setup_linux_cuda
+
                 _setup_linux_cuda()
 
             mock_execv.assert_not_called()
@@ -224,6 +251,7 @@ class TestSetupLinuxCuda:
             with patch("multiprocessing.parent_process", return_value=object()):
                 with patch("os.execv") as mock_execv:
                     from buzz.cuda_setup import _setup_linux_cuda
+
                     _setup_linux_cuda()
 
                 mock_execv.assert_not_called()
@@ -234,9 +262,12 @@ class TestSetupWindowsDllDirectories:
         lib_dir = tmp_path / "lib"
         lib_dir.mkdir()
 
-        with patch("buzz.cuda_setup._get_nvidia_package_lib_dirs", return_value=[lib_dir]):
+        with patch(
+            "buzz.cuda_setup._get_nvidia_package_lib_dirs", return_value=[lib_dir]
+        ):
             with patch("buzz.cuda_setup.os") as mock_os:
                 from buzz.cuda_setup import _setup_windows_dll_directories
+
                 _setup_windows_dll_directories()
 
             mock_os.add_dll_directory.assert_called_once_with(str(lib_dir))
@@ -245,6 +276,7 @@ class TestSetupWindowsDllDirectories:
         with patch("buzz.cuda_setup._get_nvidia_package_lib_dirs", return_value=[]):
             with patch("buzz.cuda_setup.logger") as mock_logger:
                 from buzz.cuda_setup import _setup_windows_dll_directories
+
                 _setup_windows_dll_directories()
 
             mock_logger.warning.assert_called_once()
@@ -255,6 +287,7 @@ class TestSetupCudaLibraries:
         with patch("platform.system", return_value="Windows"):
             with patch("buzz.cuda_setup._setup_windows_dll_directories") as mock_win:
                 from buzz.cuda_setup import setup_cuda_libraries
+
                 setup_cuda_libraries()
             mock_win.assert_called_once()
 
@@ -262,6 +295,7 @@ class TestSetupCudaLibraries:
         with patch("platform.system", return_value="Linux"):
             with patch("buzz.cuda_setup._setup_linux_cuda") as mock_linux:
                 from buzz.cuda_setup import setup_cuda_libraries
+
                 setup_cuda_libraries()
             mock_linux.assert_called_once()
 
@@ -270,6 +304,7 @@ class TestSetupCudaLibraries:
             with patch("buzz.cuda_setup._setup_windows_dll_directories") as mock_win:
                 with patch("buzz.cuda_setup._setup_linux_cuda") as mock_linux:
                     from buzz.cuda_setup import setup_cuda_libraries
+
                     setup_cuda_libraries()
             mock_win.assert_not_called()
             mock_linux.assert_not_called()
@@ -282,9 +317,12 @@ class TestPreloadLinuxLibrariesFallback:
         so_file = lib_dir / "libfoo.so.1"
         so_file.touch()
 
-        with patch("buzz.cuda_setup._get_nvidia_package_lib_dirs", return_value=[lib_dir]):
+        with patch(
+            "buzz.cuda_setup._get_nvidia_package_lib_dirs", return_value=[lib_dir]
+        ):
             with patch("ctypes.CDLL") as mock_cdll:
                 from buzz.cuda_setup import _preload_linux_libraries_fallback
+
                 _preload_linux_libraries_fallback()
             mock_cdll.assert_called()
 
@@ -294,8 +332,28 @@ class TestPreloadLinuxLibrariesFallback:
         skip_file = lib_dir / "libnvblas.so.1"
         skip_file.touch()
 
-        with patch("buzz.cuda_setup._get_nvidia_package_lib_dirs", return_value=[lib_dir]):
+        with patch(
+            "buzz.cuda_setup._get_nvidia_package_lib_dirs", return_value=[lib_dir]
+        ):
             with patch("ctypes.CDLL") as mock_cdll:
                 from buzz.cuda_setup import _preload_linux_libraries_fallback
+
                 _preload_linux_libraries_fallback()
             mock_cdll.assert_not_called()
+
+
+def test_windows_native_cuda_paths_are_scoped_and_idempotent(tmp_path, monkeypatch):
+    import os
+    from buzz import cuda_setup
+
+    runtime = tmp_path / "cudnn"
+    runtime.mkdir()
+    (runtime / "cudnn_ops64_9.dll").touch()
+    monkeypatch.setenv("PATH", "original")
+    monkeypatch.setattr(
+        cuda_setup, "_get_nvidia_package_lib_dirs", lambda: [tmp_path, runtime]
+    )
+    monkeypatch.setattr(os, "add_dll_directory", lambda _: None, raising=False)
+    cuda_setup._setup_windows_dll_directories()
+    cuda_setup._setup_windows_dll_directories()
+    assert os.environ["PATH"].split(os.pathsep) == [str(runtime), "original"]

@@ -219,7 +219,7 @@ def test_history_newest_default_preserves_explicit_then_selects_created(
     assert panel.selected_id == first.summary_id
     third = control.import_response(MEETING_ID, meeting_summary_to_json(summary()))
     assert panel.selected_id == third.summary_id
-    assert "None recorded" in panel.content.toPlainText()
+    assert "None recorded" not in panel.content.toPlainText()
     assert "Profile version" in panel.provenance.text()
 
 
@@ -727,3 +727,56 @@ def test_clipboard_failure_does_not_prepare_import_or_relabel_old_request(
     panel.copy()
     assert control.manual_contexts[MEETING_ID] is context
     assert "phrase one" in original
+
+
+def test_api_cancel_while_provider_running(controller, qtbot):
+    control, provider = controller
+    control.submit(MEETING_ID, config())
+    qtbot.waitUntil(provider.entered.is_set)
+    control.cancel()
+    provider.allow_result.set()
+    provider.allow_cleanup.set()
+    qtbot.waitUntil(lambda: not control.busy)
+    assert not control.service.repository.items
+
+
+def test_manual_clipboard_wrong_reference_and_edit(controller, qtbot, tmp_path):
+    from PyQt6.QtWidgets import QTableWidgetItem
+    from buzz.widgets.meeting_notes_editor import NotesEditor
+
+    control, _ = controller
+    rendered = control.copy_request(
+        MEETING_ID, copy=lambda _: None, guidance="突出行动"
+    )
+    ref = control.references[MEETING_ID]
+    assert ref in rendered and "突出行动" in rendered
+    body = meeting_summary_to_json(summary())
+    with pytest.raises(NotesError):
+        control.import_response(MEETING_ID, "BUZZ-wrong\n" + body)
+    original = control.import_response(MEETING_ID, ref + "\n" + body)
+    editor = NotesEditor(original, lambda value: control.revise(original, value), None)
+    qtbot.addWidget(editor)
+    editor.summary.setPlainText("修改后的摘要")
+    table = editor.tables["action_items"]
+    table.insertRow(0)
+    for i, value in enumerate(("交付", "王", "bad-date")):
+        table.setItem(0, i, QTableWidgetItem(value))
+    editor.commit()
+    assert control.history(MEETING_ID) == (original,)
+    table.item(0, 2).setText("2027-01-30")
+    editor.commit()
+    first, edited = control.history(MEETING_ID)
+    assert first == original and edited.summary_id != original.summary_id
+    from zipfile import ZipFile
+
+    for suffix in (".md", ".txt", ".docx"):
+        path = tmp_path / ("minutes" + suffix)
+        control.export(MEETING_ID, edited.summary_id, path)
+        if suffix == ".docx":
+            with ZipFile(path) as doc:
+                text = doc.read("word/document.xml").decode()
+        else:
+            text = path.read_text(encoding="utf8")
+        assert all(
+            word in text for word in ("修改后的摘要", "王", "交付", "2027-01-30")
+        )

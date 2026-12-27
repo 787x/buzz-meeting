@@ -5,6 +5,17 @@ import tempfile
 from datetime import datetime, timezone
 
 
+def meeting_title(folder):
+    try:
+        path = folder / "title.txt"
+        if folder.is_symlink() or folder.is_junction() or path.is_symlink():
+            return ""
+        with path.open(encoding="utf8") as stream:
+            return stream.read(256).strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
 def edits_path(snapshot):
     track = snapshot.meeting.microphone
     if track is None or snapshot.final_generation is None:

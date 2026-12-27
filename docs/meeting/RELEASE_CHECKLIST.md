@@ -1,6 +1,6 @@
 # Meeting Windows release evidence
 
-Keep version `1.4.6` synchronized in `pyproject.toml`, `Makefile`, and
+See [current verification](VERIFICATION.md). Keep version `1.4.7` synchronized in `pyproject.toml`, `Makefile`, and
 `buzz/__version__.py`. If an isolated upgrade smoke demonstrates that the same
 version cannot upgrade correctly, stop for a version decision. Do not infer a
 version bump from the existence of a hardening PR.

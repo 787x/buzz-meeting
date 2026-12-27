@@ -1,7 +1,12 @@
 """Meeting Detail AI Notes presentation and local round-trip/export dialogs."""
 from pathlib import Path
+from PyQt6.QtCore import pyqtSignal
+from buzz.widgets.meeting_notes_editor import NotesEditor
 from PyQt6.QtWidgets import (
     QApplication,
+    QLineEdit,
+    QSpinBox,
+    QHBoxLayout,
     QWidget,
     QVBoxLayout,
     QGridLayout,
@@ -43,9 +48,8 @@ def summary_text(artifact):
         ("Risks", [r.text for r in summary.risks]),
     )
     for label, values in collections:
-        sections.append(
-            label + "\n" + ("\n".join(values) if values else "None recorded")
-        )
+        if values:
+            sections.append(label + "\n" + "\n".join(values))
     return "\n\n".join(sections)
 
 
@@ -60,6 +64,11 @@ class ManualResponseDialog(QDialog):
             f"Paste the response to your copied request. Limit: {MANUAL_RESPONSE_MAX_CHARS:,} characters.",
             self,
         )
+        self.reference = controller.references.get(meeting_id)
+        if self.reference:
+            self.message.setText(
+                f"Paste the entire reply including its first line {self.reference}. Limit 65,536 characters."
+            )
         self.message.setWordWrap(True)
         self.input = QPlainTextEdit(self)
         self.strict = QPushButton("Import AI Response", self)
@@ -82,6 +91,15 @@ class ManualResponseDialog(QDialog):
             )
 
     def process(self, repair):
+        if (
+            self.reference
+            and self.input.toPlainText().strip().partition("\n")[0].strip()
+            != self.reference
+        ):
+            self.message.setText(
+                f"Wrong or missing first line. Check the meeting and request ({self.reference})."
+            )
+            return
         try:
             self.controller.import_response(
                 self.meeting_id, self.input.toPlainText(), repair=repair
@@ -113,6 +131,8 @@ class ManualResponseDialog(QDialog):
 
 
 class MeetingNotesPanel(QWidget):
+    locate = pyqtSignal(object, object)
+
     def __init__(self, controller, configuration, parent=None):
         super().__init__(parent)
         self.controller, self.configuration = controller, configuration
@@ -131,6 +151,34 @@ class MeetingNotesPanel(QWidget):
         self.message.setWordWrap(True)
         self.source = QLabel(self)
         self.source.setWordWrap(True)
+        self.source.setToolTip(
+            "Generation always uses the latest saved transcript, even when viewing history."
+        )
+        self.guidance = QLineEdit()
+        self.guidance.setPlaceholderText(
+            "Optional instructions e.g. focus on deadlines"
+        )
+        self.guidance.setMaxLength(500)
+        self.budget = QSpinBox()
+        self.budget.setRange(6, 500)
+        self.budget.setValue(24)
+        self.budget.setSuffix(" KB")
+        self.budget.setToolTip(
+            "API input per request, UTF-8. Leave room for output. Reduce for smaller models."
+        )
+        options = QHBoxLayout()
+        options.addWidget(self.guidance)
+        options.addWidget(QLabel("API input limit"))
+        options.addWidget(self.budget)
+        self.links = QComboBox()
+        self.links.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.links.activated.connect(self.jump)
+        self.history.setMinimumContentsLength(22)
+        self.history.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
         self.actions = {}
         buttons = QGridLayout()
         for name, callback in (
@@ -139,6 +187,8 @@ class MeetingNotesPanel(QWidget):
             ("Generate with API", self.generate),
             ("API Configuration", self.configure),
             ("Export Minutes", self.export),
+            ("Edit as New Version", self.edit),
+            ("Cancel API", self.controller.cancel),
             ("Retry Save", self.retry_save),
             ("Discard Pending Save", self.discard_save),
         ):
@@ -155,6 +205,8 @@ class MeetingNotesPanel(QWidget):
             self.message,
         ):
             layout.addWidget(widget)
+        layout.addWidget(self.links)
+        layout.addLayout(options)
         layout.addLayout(buttons)
         controller.changed.connect(self.changed)
         controller.status.connect(self.status)
@@ -162,6 +214,7 @@ class MeetingNotesPanel(QWidget):
 
     def open_meeting(self, meeting_id):
         if self.meeting_id != meeting_id:
+            self.guidance.clear()
             self.selected_id = None
             self.artifacts = {}
             self.history.blockSignals(True)
@@ -206,9 +259,9 @@ class MeetingNotesPanel(QWidget):
         try:
             context = self.controller.prepare(self.meeting_id)
             self.source.setText(
-                "Uses current reviewed speaker names."
+                "Uses the latest record. Automatic speaker assignments are marked as inferred."
                 if context.review_id
-                else "Uses final transcript only. No fresh readable speaker review participates."
+                else "Uses the latest saved transcript. No current speaker labels available."
             )
             ready = True
         except Exception:
@@ -226,6 +279,9 @@ class MeetingNotesPanel(QWidget):
             and not pending
             and not self.controller.busy
             and not self.controller.closing
+        )
+        self.actions["Cancel API"].setEnabled(
+            self.controller.operation_meeting_id == self.meeting_id
         )
         self.actions["Retry Save"].setEnabled(pending)
         self.actions["Discard Pending Save"].setEnabled(pending)
@@ -267,7 +323,24 @@ class MeetingNotesPanel(QWidget):
         self.selected_id = self.history.currentData()
         self.render_selected()
 
+    def edit(self):
+        artifact = self.artifacts[self.selected_id]
+        NotesEditor(
+            artifact, lambda result: self.controller.revise(artifact, result), self
+        ).exec()
+        self.refresh()
+
+    def jump(self, index):
+        if index > 0:
+            self.locate.emit(
+                self.artifacts[self.selected_id].source_generation_id,
+                self.links.itemData(index),
+            )
+
     def render_selected(self):
+        self.links.clear()
+        self.links.hide()
+        self.actions["Edit as New Version"].setEnabled(False)
         artifact = self.artifacts.get(self.selected_id)
         self.actions["Export Minutes"].setEnabled(artifact is not None)
         if artifact is None:
@@ -277,8 +350,28 @@ class MeetingNotesPanel(QWidget):
             )
             return
         self.content.setPlainText(summary_text(artifact))
+        freshness = self.controller.freshness(artifact)
+        fresh = freshness is MeetingSummaryFreshness.FRESH
+        self.actions["Edit as New Version"].setEnabled(
+            fresh and self.meeting_id not in self.controller.candidates
+        )
+        self.links.addItem("Verify in transcript…")
+        for key in ("topics", "decisions", "action_items", "open_questions", "risks"):
+            for item in getattr(artifact.summary, key):
+                if item.source_start_ns is not None:
+                    sec = item.source_start_ns // 1_000_000_000
+                    label = (
+                        getattr(item, "title", None)
+                        or getattr(item, "task", None)
+                        or item.text
+                    )
+                    self.links.addItem(
+                        f"{sec//3600:02}:{sec//60%60:02}:{sec%60:02}  {label[:55]}",
+                        item.source_start_ns,
+                    )
+        self.links.setVisible(self.links.count() > 1)
         self.provenance.setText(
-            f"Created: {artifact.created_at.astimezone().isoformat()} | {freshness_text(self.controller.freshness(artifact))}\n"
+            f"Created: {artifact.created_at.astimezone().isoformat()} | {freshness_text(freshness)}\n"
             f"Source generation: {artifact.source_generation_id} | Profile version: {artifact.source_profile_version}\n"
             f"Review ID: {artifact.source_review_id or 'None'} | Revision: {artifact.source_review_revision if artifact.source_review_revision is not None else 'None'}\n"
             f"Schema version: {artifact.summary.schema_version} | Prompt version: {artifact.summary.prompt_version}"
@@ -286,9 +379,13 @@ class MeetingNotesPanel(QWidget):
 
     def copy(self):
         try:
-            self.controller.copy_request(self.meeting_id, copy=self._copy_to_clipboard)
+            rendered = self.controller.copy_request(
+                self.meeting_id,
+                copy=self._copy_to_clipboard,
+                guidance=self.guidance.text(),
+            )
             self.message.setText(
-                "AI Request copied. Import the response to this exact request."
+                f"Copied {len(rendered):,} characters. Paste into your chosen AI and import the full reply here. Check context limits. For long meetings use a larger model or API splitting."
             )
         except Exception:
             self.message.setText(
@@ -315,7 +412,10 @@ class MeetingNotesPanel(QWidget):
     def generate(self):
         try:
             self.controller.submit(
-                self.meeting_id, self.configuration.provider_config()
+                self.meeting_id,
+                self.configuration.provider_config(),
+                self.guidance.text(),
+                self.budget.value() * 1000,
             )
         except Exception:
             self.message.setText(

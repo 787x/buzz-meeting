@@ -95,7 +95,14 @@ class TestMeetingSummaryTranscriptEntry:
     # -- M1-A: exact field set --
     def test_exact_field_set(self) -> None:
         fields = {f.name for f in dataclasses.fields(MeetingSummaryTranscriptEntry)}
-        assert fields == {"text", "source_start_ns", "source_end_ns", "speaker_name"}
+        assert fields == {
+            "text",
+            "source_start_ns",
+            "source_end_ns",
+            "speaker_name",
+            "inferred",
+            "speaker_spans",
+        }
 
     # -- L1: immutability with resilient exception handling --
     def test_existing_field_mutation_blocked(self) -> None:
@@ -175,7 +182,14 @@ class TestMeetingSummaryRequest:
     # -- M1-A: exact field set --
     def test_exact_field_set(self) -> None:
         fields = {f.name for f in dataclasses.fields(MeetingSummaryRequest)}
-        assert fields == {"schema_version", "prompt_version", "transcript"}
+        assert fields == {
+            "schema_version",
+            "prompt_version",
+            "transcript",
+            "meeting_at",
+            "meeting_title",
+            "guidance",
+        }
 
     # -- L1: immutability with resilient exception handling --
     def test_existing_field_mutation_blocked(self) -> None:

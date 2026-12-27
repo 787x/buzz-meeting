@@ -204,13 +204,13 @@ def test_unanimous_reviewed_identity_only(ids, expected):
     "words,expected",
     [
         ([(SPEAKER_B, True), (SPEAKER_B, True)], "Alice"),
-        ([(SPEAKER_B, False), (SPEAKER_B, False)], None),
-        ([(SPEAKER_B, True), (SPEAKER_B, False)], None),
+        ([(SPEAKER_B, False), (SPEAKER_B, False)], "Alice"),
+        ([(SPEAKER_B, True), (SPEAKER_B, False)], "Alice"),
         ([(SPEAKER_B, True), (SPEAKER_A, True)], None),
         ([(None, True)], None),
     ],
 )
-def test_segment_identity_requires_unanimous_explicit_assignments(words, expected):
+def test_segment_identity_marks_inferred_assignments(words, expected):
     reviewed = replace(
         review(),
         words=tuple(
@@ -219,6 +219,9 @@ def test_segment_identity_requires_unanimous_explicit_assignments(words, expecte
         ),
     )
     context = assemble(snapshot(review_state=RS.FRESH, review_value=reviewed))
+    assert context.request.transcript[0].inferred == bool(
+        expected and not all(flag for _, flag in words)
+    )
     assert context.request.transcript[0].speaker_name == expected
     assert (context.review_id, context.review_revision) == (
         reviewed.id,
@@ -462,3 +465,27 @@ def test_application_service_has_no_qt_or_qsql_imports():
     assert not any(
         name.startswith(("PyQt", "buzz.db", "buzz.widgets")) for name in modules
     )
+
+
+def test_mixed_speakers_preserve_named_word_without_reintroducing_old_text():
+    words = (reviewed_word(0, SPEAKER_B, True), reviewed_word(1, None, False))
+    source = snapshot(
+        review_state=RS.FRESH, review_value=replace(review(), words=words)
+    )
+    first, *rest = source.transcript.segments
+    source = replace(
+        source,
+        transcript=replace(
+            source.transcript, segments=(replace(first, text="word-0 word-1"), *rest)
+        ),
+    )
+    entry = assemble(source).request.transcript[0]
+    assert entry.speaker_name is None
+    assert entry.speaker_spans == ((0, 6, "Alice", False), (7, 13, None, False))
+    edited = replace(
+        source,
+        transcript=replace(
+            source.transcript, segments=(replace(first, text="correction"), *rest)
+        ),
+    )
+    assert not assemble(edited).request.transcript[0].speaker_spans

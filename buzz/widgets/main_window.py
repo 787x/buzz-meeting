@@ -477,6 +477,10 @@ class MainWindow(QMainWindow):
         self.meeting_capture_widget.raise_()
         self.meeting_capture_widget.activateWindow()
 
+    def _refresh_meetings_library(self):
+        if self.meetings_library_widget is not None:
+            self.meetings_library_widget.refresh()
+
     def _meeting_saved(self, result):
         if self.meetings_library_widget is not None:
             self.meetings_library_widget.refresh()
@@ -540,6 +544,9 @@ class MainWindow(QMainWindow):
                 preview_player_factory=self.preview_player_factory,
                 parent=self,
                 flags=Qt.WindowType.Window,
+            )
+            self.meeting_detail_widget.library_changed.connect(
+                self._refresh_meetings_library
             )
         self.meeting_detail_widget.open_meeting(meeting_id)
         self.meeting_detail_widget.show()

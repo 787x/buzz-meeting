@@ -217,6 +217,9 @@ ExistingBundleValidator = Callable[[Optional[MeetingPersistenceLoadResult]], Non
 class MeetingRepository(Protocol):
     """Primitive persistence boundary implemented by the QSql adapter."""
 
+    def delete_finished(self, session_id: uuid.UUID) -> None:
+        ...
+
     def atomic_replace(
         self,
         bundle: MeetingPersistenceBundle,
@@ -344,6 +347,19 @@ class MeetingStorage:
             expected_session_id=snapshot.session_id,
             inspect_assets=True,
         )
+
+    def delete_finished(self, session_id: uuid.UUID) -> Path:
+        if not isinstance(session_id, uuid.UUID) or self.load(session_id) is None:
+            raise ValueError("Meeting unavailable")
+        directory = self._root / str(session_id)
+        if (
+            directory.is_symlink()
+            or directory.is_junction()
+            or directory.resolve() != directory
+        ):
+            raise ValueError("Unsafe meeting directory")
+        self._repository.delete_finished(session_id)
+        return directory
 
     def load(self, session_id: uuid.UUID) -> Optional[StoredMeeting]:
         session_id = self._require_session_id(session_id)

@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QTableView,
     QVBoxLayout,
@@ -96,7 +97,8 @@ class MeetingLibraryTableModel(QAbstractTableModel):
             return None
         entry = self.meeting_at(index.row())
         values = (
-            format_meeting_datetime(entry.display_at),
+            (entry.title + " · " if entry.title else "")
+            + format_meeting_datetime(entry.display_at),
             format_duration(entry.duration_seconds),
             format_remote_source(entry.remote_source_kind),
             format_meeting_state(entry.session_state),
@@ -191,9 +193,16 @@ class MeetingsLibraryWidget(QWidget):
         actions.addWidget(self.new_meeting_button)
         actions.addWidget(self.open_meeting_button)
         actions.addStretch()
+        backup = QPushButton(_("Backup folder…"))
+        backup.clicked.connect(self._backup_folder)
+        actions.addWidget(backup)
         actions.addWidget(self.refresh_button)
         layout.addLayout(actions)
         filters = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText(_("Find by name or date"))
+        self.search.textChanged.connect(self._apply_filters)
+        filters.addWidget(self.search)
         for text, combo in (
             (_("Source"), self.source_filter),
             (_("Meeting Status"), self.state_filter),
@@ -207,6 +216,22 @@ class MeetingsLibraryWidget(QWidget):
         layout.addLayout(filters)
         layout.addWidget(self.state_label)
         layout.addWidget(self.table_view)
+
+    def _backup_folder(self):
+        from platformdirs import user_data_dir
+        from PyQt6.QtCore import QUrl
+        from PyQt6.QtGui import QDesktopServices
+        from PyQt6.QtWidgets import QMessageBox
+
+        QMessageBox.information(
+            self,
+            _("Back up all meetings"),
+            _(
+                "After the folder opens, quit Buzz completely. Copy Buzz.sqlite and the entire meetings folder together to a private backup. The database includes other Buzz history too. Keep separately exported documents with your backup."
+            ),
+        )
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(user_data_dir("Buzz"))):
+            QMessageBox.warning(self, _("Backup location"), user_data_dir("Buzz"))
 
     def selected_meeting_id(self) -> uuid.UUID | None:
         selected_rows = self.table_view.selectionModel().selectedRows()
@@ -232,6 +257,7 @@ class MeetingsLibraryWidget(QWidget):
         self.open_meeting_button.setEnabled(self.selected_meeting_id() is not None)
 
     def _reset_filters(self) -> None:
+        self.search.clear()
         with QSignalBlocker(self.source_filter), QSignalBlocker(self.state_filter):
             self.source_filter.setCurrentIndex(0)
             self.state_filter.setCurrentIndex(0)
@@ -241,13 +267,18 @@ class MeetingsLibraryWidget(QWidget):
         selected_id = self.selected_meeting_id()
         source = self.source_filter.currentData()
         state = self.state_filter.currentData()
+        term = self.search.text().strip().casefold()
         entries = tuple(
             entry
             for entry in self._entries
             if (source is None or entry.remote_source_kind == source)
             and (state is None or entry.session_state == state)
+            and term
+            in f"{entry.title} {format_meeting_datetime(entry.display_at)}".casefold()
         )
-        self.reset_filters_button.setEnabled(source is not None or state is not None)
+        self.reset_filters_button.setEnabled(
+            bool(term) or source is not None or state is not None
+        )
         self.table_model.replace_entries(entries)
         self.table_view.clearSelection()
         self.table_view.setCurrentIndex(QModelIndex())
