@@ -33,16 +33,29 @@ A test pass is not packaging, installation, Actions, or release evidence.
   is part of implementation. Independent review and final review precede
   **READY TO STAGE**.
 
-## GitHub Actions execution
+## Windows Build & Release
 
-- After an explicitly authorized PR push, inspect actual PR run URLs and status.
-  A configured workflow or an empty run list does not prove CI execution.
-- After merge, explicitly run CI using `workflow_dispatch` on final `main` when
-  authorized. Preserve run URL, resolved SHA, jobs and artifact links.
-- If repository/platform availability prevents execution, record exactly:
-  `CI CONFIGURED` / `GITHUB ACTIONS EXECUTION UNAVAILABLE`.
-- `meeting-v...` tags still publish GitHub release artifacts, but must never
-  enter `publish_pypi`. Existing PR/push triggers remain active.
+- Main pushes and packaging-related PRs build without publishing. For a manual
+  test run select Actions → Windows Build & Release → Run workflow → main
+  and leave `release_tag` empty. Upstream CI remains independent.
+- Check the SHA and both **build** and **install** jobs. The artifact is uploaded
+  before the fresh Windows runner checks its checksum, installs it, tests the
+  audio helper and opens and closes Buzz. An artifact alone does not imply success.
+  Keep the run URL and download Buzz-Meeting-Windows-x64 within 14 days.
+- Verify with `Get-FileHash .\Buzz-1.4.7-windows.exe -Algorithm SHA256`
+  against SHA256SUMS.txt. Record device and upgrade results separately.
+  The workflow uses a single installer and does not sign it.
+- To publish, either enter a **new** matching tag in the manual run on main
+  or push the tag on the validated main commit. Both paths rebuild and publish
+  automatically after checks. Use `meeting-v1.4.7-rc.1` for a public prerelease
+  or `meeting-v1.4.7` for a public stable release. Do not push a tag for a dry run.
+  Only publish has contents write permission. Meeting tags bypass upstream
+  release, PyPI and Snapcraft. Preserve the older dated tags.
+- The job checks current main and the tag target against the run SHA. If main
+  advances, review the new commit and repeat validation. Never move a published
+  tag. If a manual run creates the tag but release upload fails, inspect the tag
+  and any draft before retrying. Existing releases are never overwritten.
+  Record the published hashes, as rebuilds may differ from earlier artifacts.
 
 ## Local Windows package
 
@@ -92,9 +105,9 @@ A test pass is not packaging, installation, Actions, or release evidence.
 
 - Only after independent review, fixes, final review, authorized staging/merge,
   and final-main package/install/fresh-profile/upgrade smokes may a final tag be
-  authorized. Use the existing `meeting-v...` convention and actual release date.
+  authorized. Use the exact version convention above.
 - Verify tag target equals the validated final-main SHA, checkout is clean, and
-  installer SHA/checksums are recorded. Include generated `.bin` siblings.
+  installer SHA/checksums are recorded. Stop if unexpected split installer files appear.
 - Release notes must describe the integrated Meeting Mode → AI Notes → Minutes
   workflow. The old preview's “unintegrated” descriptions and artifacts are not
   final-main evidence. Record release/tag URLs and asset hashes separately.

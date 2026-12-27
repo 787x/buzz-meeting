@@ -1,0 +1,160 @@
+name: Windows Build & Release
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-release.yml'
+      - 'scripts/windows_release.py'
+      - 'scripts/test_windows_installer.ps1'
+      - 'tests/windows_release_script_test.py'
+      - 'installer.iss'
+      - 'Buzz.spec'
+      - 'Makefile'
+  push:
+    branches: [main]
+    tags: ['meeting-v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Leave empty to build only. Publish with meeting-vX.Y.Z-rc.N or meeting-vX.Y.Z from main"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 100
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    env:
+      BUZZ_DISABLE_TELEMETRY: '1'
+      BUZZ_DISABLE_UPDATE_CHECK: '1'
+      REQUESTED_TAG: ${{ inputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Check trigger and version
+        id: plan
+        run: python scripts/windows_release.py
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          save-cache: false
+      - uses: microsoft/setup-msbuild@v3
+      - name: Install build tools
+        run: |
+          choco install innosetup ffmpeg --yes --no-progress
+          if ($LASTEXITCODE) { throw 'Chocolatey install failed' }
+          "${env:ProgramFiles(x86)}\Inno Setup 6" >> $env:GITHUB_PATH
+          "$env:ProgramFiles\Inno Setup 6" >> $env:GITHUB_PATH
+          $ver = '1.4.313.2'
+          $sdk = "$env:RUNNER_TEMP\VulkanSDK-Installer.exe"
+          curl.exe -fL --retry 3 -o $sdk "https://sdk.lunarg.com/sdk/download/$ver/windows/vulkan-sdk.exe"
+          if ($LASTEXITCODE) { throw 'Vulkan download failed' }
+          $p = Start-Process $sdk -ArgumentList '--accept-licenses --default-answer --confirm-command install' -Wait -PassThru
+          if ($p.ExitCode) { throw 'Vulkan SDK install failed' }
+          "VULKAN_SDK=C:\VulkanSDK\$ver" >> $env:GITHUB_ENV
+          "C:\VulkanSDK\$ver\bin" >> $env:GITHUB_PATH
+      - name: Build and check Windows x64 installer
+        shell: bash
+        run: |
+          uv sync --locked
+          uv run --locked make validate_release_versions
+          cp -r ./dll_backup ./buzz/
+          uv run --locked make bundle_windows
+      - name: Run meeting and release regression tests
+        timeout-minutes: 30
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONFAULTHANDLER: '1'
+        run: |
+          uv run --locked python -m pytest -o addopts= -o log_cli=false --tb=short -q \
+            tests/meeting tests/widgets/meeting*_test.py tests/db/meeting*_test.py \
+            tests/audio_capture/meeting_audio_fanout_test.py tests/windows_release_script_test.py \
+            tests/cuda_setup_test.py tests/cuda_manager_test.py tests/widgets/main_window_test.py \
+            -k 'not main_window_test or meeting or cuda_prompt'
+      - name: Record commit, download instructions and SHA-256
+        env:
+          PACKAGE_ARTIFACT: '1'
+        run: python scripts/windows_release.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Buzz-Meeting-Windows-x64
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            dist/Buzz-${{ steps.plan.outputs.version }}-windows.exe
+            dist/SHA256SUMS.txt
+            dist/RELEASE_NOTES.md
+
+  install:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@v8
+        with:
+          name: Buzz-Meeting-Windows-x64
+          path: package
+      - name: Verify checksum, install, test native audio and launch Buzz
+        env:
+          SMOKE_RUNNER: ${{ runner.environment }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: ./scripts/test_windows_installer.ps1 -Version $env:VERSION
+
+  publish:
+    needs: [build, install]
+    if: >-
+      needs.build.outputs.tag != '' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/meeting-v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency: windows-release-${{ needs.build.outputs.tag }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: Buzz-Meeting-Windows-x64
+      - name: Publish the tested installer only from the current main commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$TAG" == "meeting-v$VERSION" || "$TAG" == "meeting-v$VERSION"-rc.* ]]
+          [[ "$TAG" =~ ^meeting-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]
+          exe="Buzz-$VERSION-windows.exe"
+          [[ "$(sha256sum "$exe")" == "$(cat SHA256SUMS.txt)" ]]
+          [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release already exists. Choose a new version."
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
+          fi
+          [[ "$(gh api "repos/$GH_REPO/commits/tags/$TAG" --jq .sha)" == "$GITHUB_SHA" ]]
+          flags=()
+          if [[ "$TAG" == *-rc.* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$TAG" --verify-tag "${flags[@]}" \
+            --title "Buzz Meeting Windows x64 $TAG" --generate-notes --notes-file RELEASE_NOTES.md \
+            "$exe" SHA256SUMS.txt RELEASE_NOTES.md
