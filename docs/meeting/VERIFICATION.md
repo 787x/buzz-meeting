@@ -15,7 +15,15 @@
 | tests/widgets/main_window_test.py -k meeting | 7 | 0 | mainmeeting.log |
 | tests/cuda_setup_test.py 和 tests/cuda_manager_test.py | 83 | 1 | cuda.log |
 
-合计 1843 项通过，3 项因 POSIX 文件语义或符号链接权限跳过。合并运行重复出现 Windows access violation（combined.err，当前线程为 invalid frame），显式释放测试窗口后单独运行产品组两次通过，仍未确定合并运行原生异常根因。产品测试使用受控音源和 Provider。长纪要测试以 7200 条合成记录核对顺序、末段和预算，不代表实际录制时长或真实模型质量。另有本机 HTTP 挂起后主动取消和进程回收测试。
+合计 1843 项通过，3 项因 POSIX 文件语义或符号链接权限跳过。合并运行重复出现 Windows access violation（combined.err，当前线程为 invalid frame），显式释放测试窗口后单独运行产品组两次通过，当时未确定根因，后续定位见下。产品测试使用受控音源和 Provider。长纪要测试以 7200 条合成记录核对顺序、末段和预算，不代表实际录制时长或真实模型质量。另有本机 HTTP 挂起后主动取消和进程回收测试。
+
+## 合并测试崩溃追查（PR #57 合并后的源码）
+
+Windows 11、Python 3.13.15、PyQt 6.11.0、Qt 6.11.1。原生栈显示 Qt 定时器经 PyQt 调用 Python 时读地址 0x18。记录 Qt 定时器事件后定位到主窗口首次启动的 500 ms CUDA 安装提示。
+
+- 在触发首次提示的环境，依次运行 meeting_notes_test.py 的 test_confirmed_close_waits_for_persistence_and_verified_thread_completion 和 test_cancelled_active_meeting_close_does_not_start_ai_shutdown。在第二个测试开始前执行 gc.collect() 和 QTest.qWait(700)，旧代码复现访问冲突。替换提示对话框为 Mock 后仍可复现，未进入安装流程。
+- 对照组按 Application.window 保留主窗口引用，同样等待后未崩溃，但关闭后仍试图显示一次提示。正常应用持有主窗口，退出时通过 aboutToQuit 安排删除。反复打开会议详情不重建主窗口。未在正常安装版使用中复现该访问冲突。
+- 修复将捕获主窗口的闭包换为窗口绑定的 Qt 槽，并在确认退出时停止定时器。新增关闭但未销毁窗口的回归测试。上述两项复现测试以及强制垃圾回收的 70 项组合测试均通过。原分组范围加 3 项 CUDA 提示测试合并到同一 pytest 进程后，1846 项通过、3 项跳过、52 项未选中（avfull.log），未加载诊断插件。此前构建的 1.4.7 安装包不包含此修复。
 
 ## 真实组件
 
